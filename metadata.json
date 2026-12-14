@@ -1,0 +1,6 @@
+{
+  "name": "Scholaris",
+  "description": "AI-powered education and career intelligence platform for academic tracking, admission guidance, performance prediction, resume analysis, career planning, learning paths, and interview preparation.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
