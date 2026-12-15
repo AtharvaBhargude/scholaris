@@ -15,6 +15,7 @@ import {
   Briefcase,
   CheckCircle2,
   ClipboardCheck,
+  Copy,
   FileText,
   GraduationCap,
   LineChart as LineChartIcon,
@@ -139,6 +140,9 @@ export function DashboardHome({ user, onNavigate }: DashboardHomeProps) {
   const [data, setData] = useState<DashboardPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [university, setUniversity] = useState<{ name: string; joinCode: string | null } | null>(null);
+  const [universityError, setUniversityError] = useState<string | null>(null);
+  const [codeCopied, setCodeCopied] = useState(false);
 
   async function loadSummary() {
     setLoading(true);
@@ -155,8 +159,31 @@ export function DashboardHome({ user, onNavigate }: DashboardHomeProps) {
     }
   }
 
+  async function copyUniversityJoinCode() {
+    if (!university?.joinCode) return;
+    try {
+      await navigator.clipboard.writeText(university.joinCode);
+      setCodeCopied(true);
+    } catch {
+      setUniversityError('Could not access the clipboard. Select and copy the code manually.');
+    }
+  }
+
   useEffect(() => {
     loadSummary();
+  }, [user.id, user.role]);
+
+  useEffect(() => {
+    if (user.role !== 'admin') return;
+    authFetch('/api/admin/institution')
+      .then(async (response) => {
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Could not load university details.');
+        setUniversity(result.university);
+      })
+      .catch((loadError: unknown) => {
+        setUniversityError(loadError instanceof Error ? loadError.message : 'Could not load university details.');
+      });
   }, [user.id, user.role]);
 
   async function handleSubmitAssignment(assignmentId: number) {
@@ -424,6 +451,35 @@ export function DashboardHome({ user, onNavigate }: DashboardHomeProps) {
           </motion.div>
         </motion.div>
 
+        <section className="rounded-xl border border-[#E2E8F0] bg-white p-5 dark:border-[#1E293B] dark:bg-[#111827]">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <p className="text-xs font-medium text-[#2563EB]">University workspace</p>
+              <h2 className="mt-1 font-display text-base font-semibold">{university?.name || 'Loading university...'}</h2>
+              <p className="mt-1 text-xs text-[#64748B] dark:text-[#94A3B8]">
+                Share this code with students and faculty so they join this isolated workspace.
+              </p>
+            </div>
+            {university?.joinCode && (
+              <div className="flex items-center gap-2">
+                <code className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 font-mono text-sm font-bold tracking-widest dark:border-[#1E293B] dark:bg-[#0B1120]">
+                  {university.joinCode}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => void copyUniversityJoinCode()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#E2E8F0] px-3 py-2 text-xs font-medium dark:border-[#1E293B]"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                  {codeCopied ? 'Copied' : 'Copy'}
+                </button>
+              </div>
+            )}
+          </div>
+          {universityError && <p role="alert" className="mt-3 text-xs text-red-700 dark:text-red-300">{universityError}</p>}
+          {university && !university.joinCode && <p className="mt-3 text-xs text-[#64748B] dark:text-[#94A3B8]">The demo workspace does not issue join codes.</p>}
+        </section>
+
         <motion.div
           initial={{ opacity: 0, y: 10 }}
           animate={{ opacity: 1, y: 0 }}
@@ -480,13 +536,15 @@ export function DashboardHome({ user, onNavigate }: DashboardHomeProps) {
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-6 border-b border-[#E2E8F0] dark:border-[#1E293B]">
         <div>
           <p className="text-xs font-medium text-[#2563EB]">
-            {data.profile?.studentCode || 'Student'} · Semester {data.profile?.semester ?? 6} · {data.profile?.department || user.department}
+            {data.profile?.studentCode || 'Student'} ·{' '}
+            {data.profile?.semester ? `Semester ${data.profile.semester}` : 'Semester not set'} ·{' '}
+            {data.profile?.department || user.department || 'Department not set'}
           </p>
           <h1 className="mt-1 font-display text-2xl sm:text-3xl font-bold text-[#0F172A] dark:text-[#F8FAFC]">
             Welcome back, {user.fullName}
           </h1>
           <p className="mt-1 text-sm text-[#475569] dark:text-[#94A3B8]">
-            Target Goal: {data.profile?.targetCareer || 'Machine Learning Engineer'}
+            Target Goal: {data.profile?.targetCareer || 'No target selected'}
           </p>
         </div>
 
@@ -531,10 +589,18 @@ export function DashboardHome({ user, onNavigate }: DashboardHomeProps) {
         >
           <p className="text-xs text-[#475569] dark:text-[#94A3B8]">Current CGPA</p>
           <p className="mt-2 font-mono text-2xl font-bold tabular-nums">
-            <AnimatedNumber value={data.profile ? data.profile.cgpa : 8.5} decimals={2} />
-            <span className="text-xs font-normal text-[#475569] dark:text-[#94A3B8]"> / 10</span>
+            {data.profile?.cgpa ? (
+              <>
+                <AnimatedNumber value={data.profile.cgpa} decimals={2} />
+                <span className="text-xs font-normal text-[#475569] dark:text-[#94A3B8]"> / 10</span>
+              </>
+            ) : (
+              'Not set'
+            )}
           </p>
-          <p className="mt-1 text-xs text-[#10B981]">Academic standing active</p>
+          <p className="mt-1 text-xs text-[#10B981]">
+            {data.profile?.cgpa ? 'Academic standing active' : 'Add your CGPA in Profile & Settings'}
+          </p>
         </motion.div>
 
         <motion.div
@@ -545,16 +611,16 @@ export function DashboardHome({ user, onNavigate }: DashboardHomeProps) {
         >
           <p className="text-xs text-[#475569] dark:text-[#94A3B8]">Attendance Rate</p>
           <p className="mt-2 font-mono text-2xl font-bold tabular-nums">
-            <AnimatedNumber value={data.attendancePct} suffix="%" />
+            {data.attendanceTotal > 0 ? <AnimatedNumber value={data.attendancePct} suffix="%" /> : '—'}
           </p>
           <div className="mt-2">
             <AnimatedProgressBar
               percent={data.attendancePct}
-              colorClass={data.attendancePct >= 75 ? 'bg-[#10B981]' : 'bg-amber-500'}
+              colorClass={data.attendanceTotal > 0 && data.attendancePct >= 75 ? 'bg-[#10B981]' : 'bg-amber-500'}
             />
           </div>
           <p className="mt-1.5 text-xs text-[#475569] dark:text-[#94A3B8]">
-            {data.attendanceTotal} recorded sessions
+            {data.attendanceTotal > 0 ? `${data.attendanceTotal} recorded sessions` : 'No attendance records yet'}
           </p>
         </motion.div>
 

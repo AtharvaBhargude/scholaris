@@ -1,4 +1,4 @@
-export type UserRole = 'student' | 'faculty' | 'admin';
+export type UserRole = 'student' | 'faculty' | 'admin' | 'developer';
 
 export type NavSection =
   | 'dashboard'
@@ -11,7 +11,9 @@ export type NavSection =
   | 'career'
   | 'learning'
   | 'interview'
-  | 'settings';
+  | 'settings'
+  | 'developer-dashboard'
+  | 'developer-reports';
 
 export interface PlatformUser {
   id: number;
@@ -21,6 +23,7 @@ export interface PlatformUser {
   role: UserRole;
   avatarUrl: string | null;
   department: string | null;
+  universityId: number | null;
   isActive?: boolean;
 }
 
@@ -29,6 +32,7 @@ export interface StudentProfile {
   userId: number;
   studentCode: string;
   department: string;
+  collegeName: string;
   semester: number;
   cgpa: number;
   targetCareer: string | null;

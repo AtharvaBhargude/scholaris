@@ -14,6 +14,18 @@ interface ProfileSettingsModuleProps {
   onRefresh: () => Promise<void>;
 }
 
+const DEGREE_TYPES = [
+  'Graduation — B.Tech / B.E. (Engineering)',
+  'Graduation — MBBS / BDS (Medical)',
+  'Graduation — B.Sc / B.A / B.Com / BBA',
+  'Graduation — B.A. LL.B. / LL.B. (Law)',
+  'Postgraduate — M.Tech / M.S. (Engineering & AI)',
+  'Postgraduate — M.Sc / M.A / MCA',
+  'Postgraduate — MBA / PGDM (Management)',
+  'Postgraduate — MD / MS (Medical PG)',
+  'Global Graduate — International MS / M.Comp',
+];
+
 export function ProfileSettingsModule({
   user,
   profile,
@@ -26,32 +38,39 @@ export function ProfileSettingsModule({
   const facultyProf = user.role === 'faculty' ? (profile as FacultyProfile | null) : null;
 
   const [fullName, setFullName] = useState(user.fullName);
-  const [department, setDepartment] = useState(user.department || 'Computer Science & Engineering');
-  const [targetCareer, setTargetCareer] = useState(studentProf?.targetCareer || 'Machine Learning Engineer');
-  const [cgpa, setCgpa] = useState(studentProf?.cgpa ?? 8.5);
-  const [designation, setDesignation] = useState(facultyProf?.designation || 'Associate Professor');
-  const [officeHours, setOfficeHours] = useState(facultyProf?.officeHours || 'Tue / Thu 14:00 - 16:00');
+  const [department, setDepartment] = useState(studentProf?.department || user.department || '');
+  const [collegeName, setCollegeName] = useState(studentProf?.collegeName || '');
+  const [targetCareer, setTargetCareer] = useState(studentProf?.targetCareer || '');
+  const [targetDegree, setTargetDegree] = useState(studentProf?.targetDegree || '');
+  const [cgpa, setCgpa] = useState(studentProf?.cgpa ? String(studentProf.cgpa) : '');
+  const [designation, setDesignation] = useState(facultyProf?.designation || '');
+  const [officeHours, setOfficeHours] = useState(facultyProf?.officeHours || '');
   const [saving, setSaving] = useState(false);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
-
+  const [saveError, setSaveError] = useState<string | null>(null);
   async function handleSave(e: FormEvent) {
     e.preventDefault();
     setSaving(true);
     setSavedMsg(null);
+    setSaveError(null);
     try {
       const res = await authFetch('/api/auth/profile', {
         method: 'PUT',
         body: JSON.stringify({
           fullName,
           department,
-          ...(user.role === 'student' ? { targetCareer, cgpa: Number(cgpa) } : {}),
+          ...(user.role === 'student'
+            ? { collegeName, targetCareer, targetDegree, cgpa: Number(cgpa) || 0 }
+            : {}),
           ...(user.role === 'faculty' ? { designation, officeHours } : {}),
         }),
       });
-      if (res.ok) {
-        setSavedMsg('Profile saved to PostgreSQL.');
-        await onRefresh();
-      }
+      const data = (await res.json()) as { error?: string };
+      if (!res.ok) throw new Error(data.error || 'Failed to save profile.');
+      setSavedMsg('Profile saved to PostgreSQL.');
+      await onRefresh();
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : 'Failed to save profile.');
     } finally {
       setSaving(false);
     }
@@ -91,6 +110,20 @@ export function ProfileSettingsModule({
             )}
           </AnimatePresence>
 
+          <AnimatePresence>
+            {saveError && (
+              <motion.div
+                initial={{ opacity: 0, y: -4 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -4 }}
+                transition={{ duration: 0.18, ease: EASE_SETTLE }}
+                className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2 text-xs text-red-700 dark:bg-red-950/30 dark:border-red-900 dark:text-red-300"
+              >
+                {saveError}
+              </motion.div>
+            )}
+          </AnimatePresence>
+
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="block text-xs font-medium mb-1">Full Name</label>
@@ -112,39 +145,85 @@ export function ProfileSettingsModule({
             </div>
           </div>
 
-          <div>
-            <label className="block text-xs font-medium mb-1">Department</label>
-            <input
-              type="text"
-              value={department}
-              onChange={(e) => setDepartment(e.target.value)}
-              className="w-full rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-sm dark:bg-[#0B1120] dark:border-[#1E293B]"
-            />
-          </div>
-
           {user.role === 'student' && (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium mb-1">Department / Field of Study</label>
+                  <input
+                    type="text"
+                    value={department}
+                    onChange={(e) => setDepartment(e.target.value)}
+                    placeholder="Enter your department"
+                    className="w-full rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-sm dark:bg-[#0B1120] dark:border-[#1E293B]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium mb-1">College / Institution Name</label>
+                  <input
+                    type="text"
+                    value={collegeName}
+                    onChange={(e) => setCollegeName(e.target.value)}
+                    placeholder="Enter your college or institution"
+                    className="w-full rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-sm dark:bg-[#0B1120] dark:border-[#1E293B]"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium mb-1">Degree Type / Admission Track</label>
+                <select
+                  value={targetDegree}
+                  onChange={(e) => setTargetDegree(e.target.value)}
+                  className="w-full rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-sm dark:bg-[#0B1120] dark:border-[#1E293B]"
+                >
+                  <option value="">Select a degree type</option>
+                  {targetDegree && !DEGREE_TYPES.some((degree) => degree === targetDegree) && (
+                    <option value={targetDegree}>{targetDegree}</option>
+                  )}
+                  {DEGREE_TYPES.map((degree) => (
+                    <option key={degree} value={degree}>{degree}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
                 <label className="block text-xs font-medium mb-1">Target Career</label>
                 <input
                   type="text"
                   value={targetCareer}
                   onChange={(e) => setTargetCareer(e.target.value)}
+                  placeholder="Optional"
                   className="w-full rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-sm dark:bg-[#0B1120] dark:border-[#1E293B]"
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium mb-1">Current CGPA</label>
+                <label className="block text-xs font-medium mb-1">Current CGPA (out of 10)</label>
                 <input
                   type="number"
                   step="0.01"
                   min="0"
                   max="10"
                   value={cgpa}
-                  onChange={(e) => setCgpa(Number(e.target.value))}
+                  onChange={(e) => setCgpa(e.target.value)}
+                  placeholder="Optional"
                   className="w-full rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-sm font-mono dark:bg-[#0B1120] dark:border-[#1E293B]"
                 />
               </div>
+            </div>
+            </>
+          )}
+
+          {user.role === 'faculty' && (
+            <div>
+              <label className="block text-xs font-medium mb-1">Department</label>
+              <input
+                type="text"
+                value={department}
+                onChange={(e) => setDepartment(e.target.value)}
+                className="w-full rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-sm dark:bg-[#0B1120] dark:border-[#1E293B]"
+              />
             </div>
           )}
 
@@ -156,6 +235,7 @@ export function ProfileSettingsModule({
                   type="text"
                   value={designation}
                   onChange={(e) => setDesignation(e.target.value)}
+                  placeholder="Optional"
                   className="w-full rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-sm dark:bg-[#0B1120] dark:border-[#1E293B]"
                 />
               </div>
@@ -165,6 +245,7 @@ export function ProfileSettingsModule({
                   type="text"
                   value={officeHours}
                   onChange={(e) => setOfficeHours(e.target.value)}
+                  placeholder="Optional"
                   className="w-full rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-sm dark:bg-[#0B1120] dark:border-[#1E293B]"
                 />
               </div>

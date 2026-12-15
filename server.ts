@@ -6,7 +6,7 @@ import crypto from 'crypto';
 import multer from 'multer';
 import mammoth from 'mammoth';
 import { PDFParse } from 'pdf-parse';
-import { and, count, desc, eq, inArray } from 'drizzle-orm';
+import { and, avg, count, desc, eq, gte, inArray, isNotNull, isNull, like, ne, sql } from 'drizzle-orm';
 import { createServer as createViteServer } from 'vite';
 
 import { db } from './src/db/index.ts';
@@ -37,9 +37,15 @@ import {
   quizzes,
   quizAttempts,
   practiceTests,
+  universities,
+  userReports,
+  appRatings,
+  platformSettings,
+  apiUsageEvents,
 } from './src/db/schema.ts';
 import {
   requireAuth,
+  requireUniversity,
   requireRole,
   hashPassword,
   verifyPassword,
@@ -68,12 +74,31 @@ import {
 
 const app = express();
 const PORT = Number(process.env['PORT'] || 3000);
+const DEMO_LOGIN_SETTING_KEY = 'demo_login_enabled';
 if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
   throw new Error('PORT must be a valid TCP port number.');
 }
 
 app.set('trust proxy', true);
 app.use(express.json({ limit: '2mb' }));
+
+async function isDemoLoginEnabled(): Promise<boolean> {
+  const [setting] = await db
+    .select({ value: platformSettings.value })
+    .from(platformSettings)
+    .where(eq(platformSettings.key, DEMO_LOGIN_SETTING_KEY))
+    .limit(1);
+  return setting ? setting.value === 'true' : true;
+}
+
+function getClientAbortSignal(req: Request, res: Response): AbortSignal {
+  const controller = new AbortController();
+  req.once('aborted', () => controller.abort());
+  res.once('close', () => {
+    if (!res.writableEnded) controller.abort();
+  });
+  return controller.signal;
+}
 
 // Simple in-memory API rate limiter per IP
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
@@ -97,6 +122,62 @@ function rateLimit(maxRequests = 120, windowMs = 60_000) {
 }
 app.use('/api', rateLimit(150, 60_000));
 
+const authAttemptBuckets = new Map<string, { count: number; resetAt: number }>();
+function limitAuthAttempts(req: Request, res: Response, next: NextFunction) {
+  const now = Date.now();
+  const ip = req.ip || 'unknown';
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const keys = [`ip:${ip}`];
+  if (email) keys.push(`account:${ip}:${email}`);
+
+  for (const [key, bucket] of authAttemptBuckets) {
+    if (now >= bucket.resetAt) authAttemptBuckets.delete(key);
+  }
+  const blocked = keys
+    .map((key) => authAttemptBuckets.get(key))
+    .find((bucket) => bucket && bucket.count >= 5 && now < bucket.resetAt);
+  if (blocked) {
+    res.setHeader('Retry-After', String(Math.ceil((blocked.resetAt - now) / 1000)));
+    res.status(429).json({ error: 'Too many authentication attempts. Try again in 15 minutes.' });
+    return;
+  }
+
+  for (const key of keys) {
+    const bucket = authAttemptBuckets.get(key);
+    authAttemptBuckets.set(key, bucket && now < bucket.resetAt
+      ? { ...bucket, count: bucket.count + 1 }
+      : { count: 1, resetAt: now + 15 * 60_000 });
+  }
+
+  res.once('finish', () => {
+    if (res.statusCode < 400) {
+      for (const key of keys) {
+        const bucket = authAttemptBuckets.get(key);
+        if (!bucket) continue;
+        if (bucket.count <= 1) authAttemptBuckets.delete(key);
+        else authAttemptBuckets.set(key, { ...bucket, count: bucket.count - 1 });
+      }
+    }
+  });
+  next();
+}
+
+app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+  const startedAt = Date.now();
+  res.once('finish', () => {
+    const actor = (req as AuthRequest).dbUser;
+    db.insert(apiUsageEvents).values({
+      userId: actor?.id ?? null,
+      universityId: actor?.universityId ?? null,
+      path: req.originalUrl.split('?')[0],
+      method: req.method,
+      statusCode: res.statusCode,
+      durationMs: Date.now() - startedAt,
+    }).catch((error: unknown) => console.error('API usage event could not be recorded:', error));
+  });
+  next();
+});
+
 // Safe file upload configuration (memory only, max 5MB, PDF/DOCX/TXT only)
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -118,6 +199,13 @@ const upload = multer({
 
 // Helper: verify student access rights (self, assigned faculty, or admin)
 async function canAccessStudent(actor: NonNullable<AuthRequest['dbUser']>, targetStudentId: number): Promise<boolean> {
+  if (actor.universityId === null) return false;
+  const [target] = await db
+    .select({ universityId: users.universityId, role: users.role })
+    .from(users)
+    .where(eq(users.id, targetStudentId))
+    .limit(1);
+  if (!target || target.role !== 'student' || target.universityId !== actor.universityId) return false;
   if (actor.role === 'admin') return true;
   if (actor.role === 'student') return actor.id === targetStudentId;
   if (actor.role === 'faculty') {
@@ -127,7 +215,10 @@ async function canAccessStudent(actor: NonNullable<AuthRequest['dbUser']>, targe
       .where(eq(studentProfiles.userId, targetStudentId))
       .limit(1);
     if (prof.length > 0 && prof[0].assignedFacultyId === actor.id) return true;
-    const facCourses = await db.select().from(courses).where(eq(courses.facultyUserId, actor.id));
+    const facCourses = await db
+      .select()
+      .from(courses)
+      .where(and(eq(courses.facultyUserId, actor.id), eq(courses.universityId, getUniversityId(actor))));
     if (facCourses.length === 0) return false;
     const enrolled = await db
       .select()
@@ -147,6 +238,13 @@ async function canAccessStudent(actor: NonNullable<AuthRequest['dbUser']>, targe
   return false;
 }
 
+function getUniversityId(actor: NonNullable<AuthRequest['dbUser']>): number {
+  if (actor.universityId === null) {
+    throw new Error('This operation requires an assigned university.');
+  }
+  return actor.universityId;
+}
+
 // ==========================================
 // PUBLIC CATALOG & OVERVIEW ROUTES
 // ==========================================
@@ -156,7 +254,7 @@ app.get('/api/public/overview', async (_req: Request, res: Response) => {
     const [{ value: totalStudents }] = await db
       .select({ value: count() })
       .from(users)
-      .where(eq(users.role, 'student'));
+      .where(and(eq(users.role, 'student'), eq(users.isDemo, false)));
     const [{ value: totalCourses }] = await db.select({ value: count() }).from(courses);
     const [{ value: totalInstitutions }] = await db.select({ value: count() }).from(institutions);
     const [{ value: totalRecords }] = await db.select({ value: count() }).from(academicRecords);
@@ -178,6 +276,16 @@ app.get('/api/public/overview', async (_req: Request, res: Response) => {
   }
 });
 
+app.get('/api/public/settings', async (_req: Request, res: Response) => {
+  try {
+    res.set('Cache-Control', 'no-store');
+    res.json({ demoLoginEnabled: await isDemoLoginEnabled() });
+  } catch (error) {
+    console.error('Public platform settings error:', error);
+    res.status(500).json({ error: 'Could not load platform settings.' });
+  }
+});
+
 app.get('/api/institutions', async (_req: Request, res: Response) => {
   try {
     await ensureSeeded();
@@ -192,15 +300,16 @@ app.get('/api/institutions', async (_req: Request, res: Response) => {
 // ==========================================
 // AUTHENTICATION ROUTES
 // ==========================================
-app.post('/api/auth/register', async (req: Request, res: Response) => {
+app.post('/api/auth/register', limitAuthAttempts, async (req: Request, res: Response) => {
   try {
     await ensureSeeded();
-    const { email, password, fullName, role, department } = req.body as {
+    const { email, password, fullName, role, institutionName, joinCode } = req.body as {
       email?: string;
       password?: string;
       fullName?: string;
       role?: string;
-      department?: string;
+      institutionName?: string;
+      joinCode?: string;
     };
 
     if (!email || !password || !fullName) {
@@ -210,6 +319,10 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
     const normalizedEmail = email.trim().toLowerCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
       res.status(400).json({ error: 'Please provide a valid email address.' });
+      return;
+    }
+    if (normalizedEmail === process.env['DEVELOPER_EMAIL']?.trim().toLowerCase()) {
+      res.status(403).json({ error: 'This email is reserved for the private developer account.' });
       return;
     }
     if (password.length < 8) {
@@ -223,53 +336,91 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
       return;
     }
 
-    // Self-registration permits student or faculty; admin accounts are assigned by existing admin
-    const safeRole: 'student' | 'faculty' = role === 'faculty' ? 'faculty' : 'student';
+    const safeRole = role === 'faculty' || role === 'admin' ? role : 'student';
+    if (role && !['student', 'faculty', 'admin'].includes(role)) {
+      res.status(400).json({ error: 'Choose a valid account role.' });
+      return;
+    }
+    if (safeRole === 'admin' && (!institutionName || institutionName.trim().length < 2)) {
+      res.status(400).json({ error: 'College or university name is required for administrator registration.' });
+      return;
+    }
+
+    let university: typeof universities.$inferSelect | undefined;
+    if (safeRole !== 'admin') {
+      if (!joinCode?.trim()) {
+        res.status(400).json({ error: 'Enter the university join code provided by your administrator.' });
+        return;
+      }
+      const [matchedUniversity] = await db
+        .select()
+        .from(universities)
+        .where(eq(universities.joinCode, joinCode.trim().toUpperCase()))
+        .limit(1);
+      if (!matchedUniversity || matchedUniversity.isDemo) {
+        res.status(400).json({ error: 'That university join code is invalid.' });
+        return;
+      }
+      university = matchedUniversity;
+    }
+
     const uid = `local-${crypto.randomUUID()}`;
     const passwordHash = hashPassword(password);
 
-    const [created] = await db
-      .insert(users)
-      .values({
-        uid,
-        email: normalizedEmail,
-        passwordHash,
-        fullName: fullName.trim(),
-        role: safeRole,
-        department: department?.trim() || 'Computer Science & Engineering',
-        isActive: true,
-      })
-      .returning();
-
-    if (safeRole === 'student') {
-      const fac = await db.select().from(users).where(eq(users.role, 'faculty')).limit(1);
-      await db.insert(studentProfiles).values({
-        userId: created.id,
-        studentCode: `SCH-${202600 + created.id}`,
-        department: created.department || 'Computer Science & Engineering',
-        semester: 6,
-        cgpa: 8.2,
-        targetCareer: 'Software / ML Engineer',
-        skills: ['Python', 'SQL', 'Problem Solving'],
-        interests: ['AI & Data Systems'],
-        strengths: ['Analytical Thinking'],
-        assignedFacultyId: fac[0]?.id ?? null,
-      });
-
-      // Enroll new student in first 2 starter courses so dashboard immediately populates
-      const starterCourses = await db.select().from(courses).limit(2);
-      for (const c of starterCourses) {
-        await db.insert(enrollments).values({ studentUserId: created.id, courseId: c.id });
+    const registration = await db.transaction(async (tx) => {
+      if (safeRole === 'admin') {
+        const [createdUniversity] = await tx.insert(universities).values({
+          name: institutionName!.trim(),
+          joinCode: crypto.randomBytes(8).toString('hex').toUpperCase(),
+          isDemo: false,
+        }).returning();
+        university = createdUniversity;
       }
-    } else {
-      await db.insert(facultyProfiles).values({
-        userId: created.id,
-        employeeCode: `FAC-${200 + created.id}`,
-        department: created.department || 'Computer Science & Engineering',
-        designation: 'Lecturer',
-        specialization: 'Computer Science',
-      });
-    }
+      const [createdUser] = await tx
+        .insert(users)
+        .values({
+          uid,
+          email: normalizedEmail,
+          passwordHash,
+          fullName: fullName.trim(),
+          role: safeRole,
+          department: '',
+          universityId: university!.id,
+          isDemo: false,
+          isActive: true,
+        })
+        .returning();
+
+      if (safeRole === 'student') {
+        await tx.insert(studentProfiles).values({
+          userId: createdUser.id,
+          studentCode: `SCH-${202600 + createdUser.id}`,
+          department: '',
+          collegeName: university!.name,
+          semester: 0,
+          cgpa: 0,
+          targetCareer: null,
+          targetDegree: null,
+          preferredLocation: null,
+          budgetUsd: null,
+          skills: [],
+          interests: [],
+          strengths: [],
+          workEnvironment: null,
+        });
+      } else if (safeRole === 'faculty') {
+        await tx.insert(facultyProfiles).values({
+          userId: createdUser.id,
+          employeeCode: `FAC-${200 + createdUser.id}`,
+          department: '',
+          designation: '',
+          specialization: '',
+          officeHours: '',
+        });
+      }
+      return createdUser;
+    });
+    const created = registration;
 
     const token = signSessionToken({ uid: created.uid, email: created.email, role: created.role });
     res.status(201).json({
@@ -282,7 +433,11 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
         role: created.role,
         department: created.department,
         avatarUrl: created.avatarUrl,
+        universityId: created.universityId,
       },
+      university: university
+        ? { id: university.id, name: university.name, joinCode: safeRole === 'admin' ? university.joinCode : undefined }
+        : null,
     });
   } catch (error) {
     console.error('Registration error:', error);
@@ -290,7 +445,7 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
   }
 });
 
-app.post('/api/auth/login', async (req: Request, res: Response) => {
+app.post('/api/auth/login', limitAuthAttempts, async (req: Request, res: Response) => {
   try {
     await ensureSeeded();
     const { email, password } = req.body as { email?: string; password?: string };
@@ -301,7 +456,7 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
 
     const normalizedEmail = email.trim().toLowerCase();
     const found = await db.select().from(users).where(eq(users.email, normalizedEmail)).limit(1);
-    if (found.length === 0 || !found[0].passwordHash) {
+    if (found.length === 0 || found[0].isDemo || !found[0].passwordHash) {
       res.status(401).json({ error: 'Invalid email or password.' });
       return;
     }
@@ -329,6 +484,7 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
         role: user.role,
         department: user.department,
         avatarUrl: user.avatarUrl,
+        universityId: user.universityId,
       },
     });
   } catch (error) {
@@ -338,8 +494,12 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
 });
 
 // Sandbox Demo Login for clearly labeled seeded demo profiles (Student / Faculty / Admin)
-app.post('/api/auth/demo-login', async (req: Request, res: Response) => {
+app.post('/api/auth/demo-login', limitAuthAttempts, async (req: Request, res: Response) => {
   try {
+    if (!(await isDemoLoginEnabled())) {
+      res.status(403).json({ error: 'Mock login is currently disabled by the developer.' });
+      return;
+    }
     await ensureSeeded();
     const { role } = req.body as { role?: 'student' | 'faculty' | 'admin' };
     const targetEmail =
@@ -349,12 +509,28 @@ app.post('/api/auth/demo-login', async (req: Request, res: Response) => {
           ? 'dr.elena.vance@scholaris.edu'
           : 'alex.rivera@scholaris.edu';
 
-    const found = await db.select().from(users).where(eq(users.email, targetEmail)).limit(1);
-    if (found.length === 0) {
+    const found = await db.select().from(users).where(and(eq(users.email, targetEmail), eq(users.isDemo, true))).limit(1);
+    if (found.length === 0 || !found[0].universityId) {
       res.status(404).json({ error: 'Sandbox profile not found.' });
       return;
     }
     const user = found[0];
+    if (!user.isActive) {
+      res.status(403).json({ error: 'This sandbox account is inactive.' });
+      return;
+    }
+    (req as AuthRequest).dbUser = {
+      id: user.id,
+      uid: user.uid,
+      email: user.email,
+      fullName: user.fullName,
+      role: user.role as 'student' | 'faculty' | 'admin',
+      avatarUrl: user.avatarUrl,
+      department: user.department,
+      universityId: user.universityId,
+      isDemo: user.isDemo,
+      isActive: user.isActive,
+    };
     const token = signSessionToken({ uid: user.uid, email: user.email, role: user.role });
     res.json({
       token,
@@ -366,6 +542,7 @@ app.post('/api/auth/demo-login', async (req: Request, res: Response) => {
         role: user.role,
         department: user.department,
         avatarUrl: user.avatarUrl,
+        universityId: user.universityId,
       },
     });
   } catch (error) {
@@ -374,7 +551,161 @@ app.post('/api/auth/demo-login', async (req: Request, res: Response) => {
   }
 });
 
-app.post('/api/auth/forgot-password', async (req: Request, res: Response) => {
+app.post('/api/auth/developer-login', limitAuthAttempts, async (req: Request, res: Response) => {
+  try {
+    const configuredEmail = process.env['DEVELOPER_EMAIL']?.trim().toLowerCase();
+    const configuredPassword = process.env['DEVELOPER_PASSWORD'];
+    if (!configuredEmail || !configuredPassword) {
+      res.status(503).json({ error: 'Developer sign-in is not configured on this server.' });
+      return;
+    }
+
+    const { email, password } = req.body as { email?: string; password?: string };
+    const candidateEmail = email?.trim().toLowerCase() || '';
+    const candidatePassword = password || '';
+    const emailMatches = candidateEmail === configuredEmail;
+    const expected = Buffer.from(configuredPassword);
+    const provided = Buffer.from(candidatePassword);
+    const passwordMatches = expected.length === provided.length && crypto.timingSafeEqual(expected, provided);
+    if (!emailMatches || !passwordMatches) {
+      res.status(401).json({ error: 'Invalid developer credentials.' });
+      return;
+    }
+
+    const existingDevelopers = await db.select().from(users).where(eq(users.role, 'developer'));
+    if (existingDevelopers.some((account) => account.email !== configuredEmail)) {
+      res.status(409).json({ error: 'A different developer account is already configured.' });
+      return;
+    }
+    let [developer] = await db.select().from(users).where(eq(users.email, configuredEmail)).limit(1);
+    if (developer && (developer.role !== 'developer' || developer.isDemo)) {
+      res.status(409).json({ error: 'The configured developer email is already assigned to another account.' });
+      return;
+    }
+    if (!developer) {
+      const uid = `developer-${crypto.createHash('sha256').update(configuredEmail).digest('hex').slice(0, 32)}`;
+      const [created] = await db
+        .insert(users)
+        .values({
+          uid,
+          email: configuredEmail,
+          fullName: process.env['DEVELOPER_NAME']?.trim() || 'Developer',
+          role: 'developer',
+          department: '',
+          universityId: null,
+          isDemo: false,
+          isActive: true,
+        })
+        .returning();
+      developer = created;
+    }
+    if (!developer.isActive) {
+      res.status(403).json({ error: 'Developer account is deactivated.' });
+      return;
+    }
+
+    const token = signSessionToken({ uid: developer.uid, email: developer.email, role: developer.role });
+    res.json({
+      token,
+      user: {
+        id: developer.id,
+        uid: developer.uid,
+        email: developer.email,
+        fullName: developer.fullName,
+        role: developer.role,
+        department: developer.department,
+        avatarUrl: developer.avatarUrl,
+        universityId: developer.universityId,
+      },
+    });
+  } catch (error) {
+    console.error('Developer login error:', error);
+    res.status(500).json({ error: 'Developer sign-in failed.' });
+  }
+});
+
+app.post('/api/universities/join', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const actor = req.dbUser!;
+    const { joinCode } = req.body as { joinCode?: string };
+    if (!['student', 'faculty', 'admin'].includes(actor.role)) {
+      res.status(403).json({ error: 'This account type cannot join by university code.' });
+      return;
+    }
+    if (actor.isDemo) {
+      res.status(403).json({ error: 'Demo accounts cannot join real university workspaces.' });
+      return;
+    }
+    if (actor.universityId) {
+      res.status(409).json({ error: 'This account already belongs to a university.' });
+      return;
+    }
+    if (!joinCode?.trim()) {
+      res.status(400).json({ error: 'A university join code is required.' });
+      return;
+    }
+    const [university] = await db
+      .select()
+      .from(universities)
+      .where(eq(universities.joinCode, joinCode.trim().toUpperCase()))
+      .limit(1);
+    if (!university || university.isDemo) {
+      res.status(400).json({ error: 'That university join code is invalid.' });
+      return;
+    }
+    const joined = await db.transaction(async (tx) => {
+      const updatedUsers = await tx
+        .update(users)
+        .set({ universityId: university.id, updatedAt: new Date() })
+        .where(and(eq(users.id, actor.id), isNull(users.universityId)))
+        .returning({ id: users.id });
+      if (updatedUsers.length === 0) return false;
+      if (actor.role === 'student') {
+        await tx
+          .update(studentProfiles)
+          .set({ collegeName: university.name, updatedAt: new Date() })
+          .where(eq(studentProfiles.userId, actor.id));
+      }
+      return true;
+    });
+    if (!joined) {
+      res.status(409).json({ error: 'This account has already joined a university.' });
+      return;
+    }
+    res.json({ message: `Joined ${university.name}.`, university: { id: university.id, name: university.name } });
+  } catch (error) {
+    console.error('University join error:', error);
+    res.status(500).json({ error: 'Could not join this university.' });
+  }
+});
+
+app.get('/api/admin/institution', requireAuth, requireUniversity, requireRole('admin'), async (req: AuthRequest, res: Response) => {
+  try {
+    const actor = req.dbUser!;
+    if (actor.universityId === null) {
+      res.status(404).json({ error: 'University is not configured for this account.' });
+      return;
+    }
+    const [university] = await db.select().from(universities).where(eq(universities.id, actor.universityId)).limit(1);
+    if (!university) {
+      res.status(404).json({ error: 'University not found.' });
+      return;
+    }
+    res.json({
+      university: {
+        id: university.id,
+        name: university.name,
+        joinCode: university.isDemo ? null : university.joinCode,
+        isDemo: university.isDemo,
+      },
+    });
+  } catch (error) {
+    console.error('Admin university fetch error:', error);
+    res.status(500).json({ error: 'Could not load university settings.' });
+  }
+});
+
+app.post('/api/auth/forgot-password', limitAuthAttempts, async (req: Request, res: Response) => {
   try {
     await ensureSeeded();
     const { email } = req.body as { email?: string };
@@ -409,7 +740,7 @@ app.post('/api/auth/forgot-password', async (req: Request, res: Response) => {
   }
 });
 
-app.post('/api/auth/reset-password', async (req: Request, res: Response) => {
+app.post('/api/auth/reset-password', limitAuthAttempts, async (req: Request, res: Response) => {
   try {
     const { email, resetCode, newPassword } = req.body as {
       email?: string;
@@ -481,7 +812,7 @@ app.get('/api/auth/me', requireAuth, async (req: AuthRequest, res: Response) => 
 app.put('/api/auth/profile', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const actor = req.dbUser!;
-    const { fullName, department, cgpa, semester, targetCareer, targetDegree, preferredLocation, budgetUsd, skills, interests, strengths, workEnvironment, bio, designation, specialization, officeHours } = req.body as Record<string, unknown>;
+    const { fullName, department, collegeName, cgpa, semester, targetCareer, targetDegree, preferredLocation, budgetUsd, skills, interests, strengths, workEnvironment, bio, designation, specialization, officeHours } = req.body as Record<string, unknown>;
 
     if (typeof fullName === 'string' && fullName.trim().length > 1) {
       await db
@@ -501,6 +832,7 @@ app.put('/api/auth/profile', requireAuth, async (req: AuthRequest, res: Response
           .update(studentProfiles)
           .set({
             department: typeof department === 'string' ? department : existing[0].department,
+            collegeName: typeof collegeName === 'string' ? collegeName : existing[0].collegeName,
             cgpa: typeof cgpa === 'number' ? cgpa : existing[0].cgpa,
             semester: typeof semester === 'number' ? semester : existing[0].semester,
             targetCareer: typeof targetCareer === 'string' ? targetCareer : existing[0].targetCareer,
@@ -543,16 +875,20 @@ app.put('/api/auth/profile', requireAuth, async (req: AuthRequest, res: Response
 // ==========================================
 // UNIFIED DASHBOARD SUMMARY
 // ==========================================
-app.get('/api/dashboard/summary', requireAuth, async (req: AuthRequest, res: Response) => {
+app.get('/api/dashboard/summary', requireAuth, requireUniversity, async (req: AuthRequest, res: Response) => {
   try {
     await ensureSeeded();
     const actor = req.dbUser!;
+    if (actor.role === 'developer') {
+      res.status(403).json({ error: 'Use the developer dashboard for platform metrics.' });
+      return;
+    }
 
     if (actor.role === 'student') {
       const [profile] = await db.select().from(studentProfiles).where(eq(studentProfiles.userId, actor.id)).limit(1);
       const attRows = await db.select().from(attendance).where(eq(attendance.studentUserId, actor.id));
       const presentCount = attRows.filter((a) => a.status === 'present' || a.status === 'late').length;
-      const attendancePct = attRows.length > 0 ? Math.round((presentCount / attRows.length) * 100) : 92;
+      const attendancePct = attRows.length > 0 ? Math.round((presentCount / attRows.length) * 100) : 0;
 
       const records = await db
         .select({
@@ -680,9 +1016,12 @@ app.get('/api/dashboard/summary', requireAuth, async (req: AuthRequest, res: Res
         })
         .from(studentProfiles)
         .innerJoin(users, eq(studentProfiles.userId, users.id))
-        .where(eq(studentProfiles.assignedFacultyId, actor.id));
+        .where(and(eq(studentProfiles.assignedFacultyId, actor.id), eq(users.universityId, getUniversityId(actor))));
 
-      const myCourses = await db.select().from(courses).where(eq(courses.facultyUserId, actor.id));
+      const myCourses = await db
+        .select()
+        .from(courses)
+        .where(and(eq(courses.facultyUserId, actor.id), eq(courses.universityId, getUniversityId(actor))));
       const allRecords = await db.select().from(academicRecords);
       const allAtt = await db.select().from(attendance);
 
@@ -706,12 +1045,21 @@ app.get('/api/dashboard/summary', requireAuth, async (req: AuthRequest, res: Res
     }
 
     // Admin overview
-    const allUsers = await db.select().from(users);
-    const allCourses = await db.select().from(courses);
-    const allRecords = await db.select().from(academicRecords);
-    const allAtt = await db.select().from(attendance);
-    const [{ value: predictionsCount }] = await db.select({ value: count() }).from(performancePredictions);
-    const [{ value: resumesCount }] = await db.select({ value: count() }).from(resumeAnalysisReports);
+    const allUsers = await db.select().from(users).where(eq(users.universityId, getUniversityId(actor)));
+    const allCourses = await db.select().from(courses).where(eq(courses.universityId, getUniversityId(actor)));
+    const studentIds = allUsers.filter((row) => row.role === 'student').map((row) => row.id);
+    const allRecords = studentIds.length
+      ? await db.select().from(academicRecords).where(inArray(academicRecords.studentUserId, studentIds))
+      : [];
+    const allAtt = studentIds.length
+      ? await db.select().from(attendance).where(inArray(attendance.studentUserId, studentIds))
+      : [];
+    const [{ value: predictionsCount }] = studentIds.length
+      ? await db.select({ value: count() }).from(performancePredictions).where(inArray(performancePredictions.studentUserId, studentIds))
+      : [{ value: 0 }];
+    const [{ value: resumesCount }] = studentIds.length
+      ? await db.select({ value: count() }).from(resumeAnalysisReports).where(inArray(resumeAnalysisReports.userId, studentIds))
+      : [{ value: 0 }];
 
     res.json({
       role: 'admin',
@@ -738,7 +1086,7 @@ app.get('/api/dashboard/summary', requireAuth, async (req: AuthRequest, res: Res
 // ==========================================
 // MODULE 2: SMART STUDENT MANAGEMENT
 // ==========================================
-app.get('/api/students', requireAuth, async (req: AuthRequest, res: Response) => {
+app.get('/api/students', requireAuth, requireUniversity, async (req: AuthRequest, res: Response) => {
   try {
     await ensureSeeded();
     const actor = req.dbUser!;
@@ -779,8 +1127,13 @@ app.get('/api/students', requireAuth, async (req: AuthRequest, res: Response) =>
 
     const rows =
       actor.role === 'faculty'
-        ? await baseQuery.where(eq(studentProfiles.assignedFacultyId, actor.id))
-        : await baseQuery;
+        ? await baseQuery.where(
+            and(
+              eq(users.universityId, getUniversityId(actor)),
+              eq(studentProfiles.assignedFacultyId, actor.id),
+            ),
+          )
+        : await baseQuery.where(eq(users.universityId, getUniversityId(actor)));
 
     res.json({ students: rows });
   } catch (error) {
@@ -789,7 +1142,7 @@ app.get('/api/students', requireAuth, async (req: AuthRequest, res: Response) =>
   }
 });
 
-app.get('/api/students/:id', requireAuth, async (req: AuthRequest, res: Response) => {
+app.get('/api/students/:id', requireAuth, requireUniversity, async (req: AuthRequest, res: Response) => {
   try {
     const studentId = Number(req.params.id);
     if (!Number.isInteger(studentId)) {
@@ -829,7 +1182,7 @@ app.get('/api/students/:id', requireAuth, async (req: AuthRequest, res: Response
       })
       .from(attendance)
       .innerJoin(courses, eq(attendance.courseId, courses.id))
-      .where(eq(attendance.studentUserId, studentId))
+      .where(and(eq(attendance.studentUserId, studentId), eq(courses.universityId, getUniversityId(req.dbUser!))))
       .orderBy(desc(attendance.date));
 
     const records = await db
@@ -848,7 +1201,7 @@ app.get('/api/students/:id', requireAuth, async (req: AuthRequest, res: Response
       })
       .from(academicRecords)
       .innerJoin(courses, eq(academicRecords.courseId, courses.id))
-      .where(eq(academicRecords.studentUserId, studentId))
+      .where(and(eq(academicRecords.studentUserId, studentId), eq(courses.universityId, getUniversityId(req.dbUser!))))
       .orderBy(desc(academicRecords.recordedAt));
 
     const studentAssignments = await db
@@ -863,7 +1216,7 @@ app.get('/api/students/:id', requireAuth, async (req: AuthRequest, res: Response
       })
       .from(assignments)
       .innerJoin(courses, eq(assignments.courseId, courses.id))
-      .where(eq(assignments.studentUserId, studentId));
+      .where(and(eq(assignments.studentUserId, studentId), eq(courses.universityId, getUniversityId(req.dbUser!))));
 
     res.json({ student, profile, attendance: attRows, academicRecords: records, assignments: studentAssignments });
   } catch (error) {
@@ -872,7 +1225,7 @@ app.get('/api/students/:id', requireAuth, async (req: AuthRequest, res: Response
   }
 });
 
-app.put('/api/students/:id', requireAuth, async (req: AuthRequest, res: Response) => {
+app.put('/api/students/:id', requireAuth, requireUniversity, async (req: AuthRequest, res: Response) => {
   try {
     const studentId = Number(req.params.id);
     if (!Number.isInteger(studentId)) {
@@ -909,7 +1262,7 @@ app.put('/api/students/:id', requireAuth, async (req: AuthRequest, res: Response
   }
 });
 
-app.get('/api/courses', requireAuth, async (_req: AuthRequest, res: Response) => {
+app.get('/api/courses', requireAuth, requireUniversity, async (req: AuthRequest, res: Response) => {
   try {
     await ensureSeeded();
     const rows = await db
@@ -924,7 +1277,8 @@ app.get('/api/courses', requireAuth, async (_req: AuthRequest, res: Response) =>
         facultyName: users.fullName,
       })
       .from(courses)
-      .leftJoin(users, eq(courses.facultyUserId, users.id));
+      .leftJoin(users, eq(courses.facultyUserId, users.id))
+      .where(eq(courses.universityId, getUniversityId(req.dbUser!)));
     res.json({ courses: rows });
   } catch (error) {
     console.error('Courses fetch error:', error);
@@ -932,8 +1286,9 @@ app.get('/api/courses', requireAuth, async (_req: AuthRequest, res: Response) =>
   }
 });
 
-app.post('/api/courses', requireAuth, requireRole('admin'), async (req: AuthRequest, res: Response) => {
+app.post('/api/courses', requireAuth, requireUniversity, requireRole('admin'), async (req: AuthRequest, res: Response) => {
   try {
+    const actor = req.dbUser!;
     const { code, title, department, credits, semester, facultyUserId } = req.body as {
       code?: string;
       title?: string;
@@ -946,9 +1301,21 @@ app.post('/api/courses', requireAuth, requireRole('admin'), async (req: AuthRequ
       res.status(400).json({ error: 'Course code, title, and department are required.' });
       return;
     }
+    if (facultyUserId) {
+      const [faculty] = await db
+        .select({ id: users.id })
+        .from(users)
+        .where(and(eq(users.id, facultyUserId), eq(users.role, 'faculty'), eq(users.universityId, getUniversityId(actor))))
+        .limit(1);
+      if (!faculty) {
+        res.status(400).json({ error: 'Selected faculty member does not belong to this university.' });
+        return;
+      }
+    }
     const [created] = await db
       .insert(courses)
       .values({
+        universityId: getUniversityId(actor),
         code: code.trim().toUpperCase(),
         title: title.trim(),
         department: department.trim(),
@@ -964,7 +1331,7 @@ app.post('/api/courses', requireAuth, requireRole('admin'), async (req: AuthRequ
   }
 });
 
-app.post('/api/attendance', requireAuth, requireRole('faculty', 'admin'), async (req: AuthRequest, res: Response) => {
+app.post('/api/attendance', requireAuth, requireUniversity, requireRole('faculty', 'admin'), async (req: AuthRequest, res: Response) => {
   try {
     const { studentUserId, courseId, date, status } = req.body as {
       studentUserId?: number;
@@ -978,6 +1345,15 @@ app.post('/api/attendance', requireAuth, requireRole('faculty', 'admin'), async 
     }
     if (!(await canAccessStudent(req.dbUser!, Number(studentUserId)))) {
       res.status(403).json({ error: 'You are not assigned to this student.' });
+      return;
+    }
+    const [course] = await db
+      .select({ id: courses.id })
+      .from(courses)
+      .where(and(eq(courses.id, Number(courseId)), eq(courses.universityId, getUniversityId(req.dbUser!))))
+      .limit(1);
+    if (!course) {
+      res.status(404).json({ error: 'Course not found in your university.' });
       return;
     }
     const [inserted] = await db
@@ -997,7 +1373,7 @@ app.post('/api/attendance', requireAuth, requireRole('faculty', 'admin'), async 
   }
 });
 
-app.get('/api/attendance/:student_id', requireAuth, async (req: AuthRequest, res: Response) => {
+app.get('/api/attendance/:student_id', requireAuth, requireUniversity, async (req: AuthRequest, res: Response) => {
   try {
     const studentId = Number(req.params.student_id);
     if (!(await canAccessStudent(req.dbUser!, studentId))) {
@@ -1014,7 +1390,7 @@ app.get('/api/attendance/:student_id', requireAuth, async (req: AuthRequest, res
       })
       .from(attendance)
       .innerJoin(courses, eq(attendance.courseId, courses.id))
-      .where(eq(attendance.studentUserId, studentId))
+      .where(and(eq(attendance.studentUserId, studentId), eq(courses.universityId, getUniversityId(req.dbUser!))))
       .orderBy(desc(attendance.date));
     res.json({ attendance: rows });
   } catch (error) {
@@ -1023,7 +1399,7 @@ app.get('/api/attendance/:student_id', requireAuth, async (req: AuthRequest, res
   }
 });
 
-app.post('/api/academic-records', requireAuth, requireRole('faculty', 'admin'), async (req: AuthRequest, res: Response) => {
+app.post('/api/academic-records', requireAuth, requireUniversity, requireRole('faculty', 'admin'), async (req: AuthRequest, res: Response) => {
   try {
     const { studentUserId, courseId, term, assessmentType, title, score, maxScore, facultyRemark } = req.body as {
       studentUserId?: number;
@@ -1041,6 +1417,15 @@ app.post('/api/academic-records', requireAuth, requireRole('faculty', 'admin'), 
     }
     if (!(await canAccessStudent(req.dbUser!, Number(studentUserId)))) {
       res.status(403).json({ error: 'You are not assigned to this student.' });
+      return;
+    }
+    const [course] = await db
+      .select({ id: courses.id })
+      .from(courses)
+      .where(and(eq(courses.id, Number(courseId)), eq(courses.universityId, getUniversityId(req.dbUser!))))
+      .limit(1);
+    if (!course) {
+      res.status(404).json({ error: 'Course not found in your university.' });
       return;
     }
     const maxVal = Number(maxScore) || 100;
@@ -1078,7 +1463,7 @@ app.post('/api/academic-records', requireAuth, requireRole('faculty', 'admin'), 
   }
 });
 
-app.get('/api/academic-records/:student_id', requireAuth, async (req: AuthRequest, res: Response) => {
+app.get('/api/academic-records/:student_id', requireAuth, requireUniversity, async (req: AuthRequest, res: Response) => {
   try {
     const studentId = Number(req.params.student_id);
     if (!(await canAccessStudent(req.dbUser!, studentId))) {
@@ -1101,7 +1486,7 @@ app.get('/api/academic-records/:student_id', requireAuth, async (req: AuthReques
       })
       .from(academicRecords)
       .innerJoin(courses, eq(academicRecords.courseId, courses.id))
-      .where(eq(academicRecords.studentUserId, studentId))
+      .where(and(eq(academicRecords.studentUserId, studentId), eq(courses.universityId, getUniversityId(req.dbUser!))))
       .orderBy(desc(academicRecords.recordedAt));
     res.json({ records: rows });
   } catch (error) {
@@ -1110,23 +1495,33 @@ app.get('/api/academic-records/:student_id', requireAuth, async (req: AuthReques
   }
 });
 
-app.put('/api/assignments/:id', requireAuth, async (req: AuthRequest, res: Response) => {
+app.put('/api/assignments/:id', requireAuth, requireUniversity, async (req: AuthRequest, res: Response) => {
   try {
     const id = Number(req.params.id);
     const { status, score } = req.body as { status?: string; score?: number };
-    const existing = await db.select().from(assignments).where(eq(assignments.id, id)).limit(1);
-    if (existing.length === 0) {
+    const [existing] = await db
+      .select({
+        id: assignments.id,
+        studentUserId: assignments.studentUserId,
+        courseId: assignments.courseId,
+        status: assignments.status,
+      })
+      .from(assignments)
+      .innerJoin(courses, eq(assignments.courseId, courses.id))
+      .where(and(eq(assignments.id, id), eq(courses.universityId, getUniversityId(req.dbUser!))))
+      .limit(1);
+    if (!existing) {
       res.status(404).json({ error: 'Assignment not found.' });
       return;
     }
-    if (!(await canAccessStudent(req.dbUser!, existing[0].studentUserId))) {
+    if (!(await canAccessStudent(req.dbUser!, existing.studentUserId))) {
       res.status(403).json({ error: 'Access denied.' });
       return;
     }
     const [updated] = await db
       .update(assignments)
       .set({
-        status: status || existing[0].status,
+        status: status || existing.status,
         ...(typeof score === 'number' && req.dbUser!.role !== 'student' ? { score } : {}),
       })
       .where(eq(assignments.id, id))
@@ -1141,7 +1536,7 @@ app.put('/api/assignments/:id', requireAuth, async (req: AuthRequest, res: Respo
 // ==========================================
 // ADMIN MANAGEMENT ROUTES
 // ==========================================
-app.get('/api/admin/users', requireAuth, requireRole('admin'), async (_req: AuthRequest, res: Response) => {
+app.get('/api/admin/users', requireAuth, requireUniversity, requireRole('admin'), async (req: AuthRequest, res: Response) => {
   try {
     const allUsers = await db
       .select({
@@ -1155,6 +1550,7 @@ app.get('/api/admin/users', requireAuth, requireRole('admin'), async (_req: Auth
         createdAt: users.createdAt,
       })
       .from(users)
+      .where(eq(users.universityId, getUniversityId(req.dbUser!)))
       .orderBy(desc(users.createdAt));
     res.json({ users: allUsers });
   } catch (error) {
@@ -1163,7 +1559,7 @@ app.get('/api/admin/users', requireAuth, requireRole('admin'), async (_req: Auth
   }
 });
 
-app.put('/api/admin/users/:id', requireAuth, requireRole('admin'), async (req: AuthRequest, res: Response) => {
+app.put('/api/admin/users/:id', requireAuth, requireUniversity, requireRole('admin'), async (req: AuthRequest, res: Response) => {
   try {
     const targetId = Number(req.params.id);
     const { role, department, isActive } = req.body as {
@@ -1171,6 +1567,10 @@ app.put('/api/admin/users/:id', requireAuth, requireRole('admin'), async (req: A
       department?: string;
       isActive?: boolean;
     };
+    if (role && !['student', 'faculty', 'admin'].includes(role)) {
+      res.status(400).json({ error: 'Choose a valid university role.' });
+      return;
+    }
     const [updated] = await db
       .update(users)
       .set({
@@ -1179,7 +1579,11 @@ app.put('/api/admin/users/:id', requireAuth, requireRole('admin'), async (req: A
         ...(typeof isActive === 'boolean' ? { isActive } : {}),
         updatedAt: new Date(),
       })
-      .where(eq(users.id, targetId))
+      .where(and(
+        eq(users.id, targetId),
+        eq(users.universityId, getUniversityId(req.dbUser!)),
+        eq(users.isDemo, req.dbUser!.isDemo),
+      ))
       .returning({
         id: users.id,
         email: users.email,
@@ -1188,10 +1592,279 @@ app.put('/api/admin/users/:id', requireAuth, requireRole('admin'), async (req: A
         department: users.department,
         isActive: users.isActive,
       });
+    if (!updated) {
+      res.status(404).json({ error: 'User not found in your university.' });
+      return;
+    }
     res.json({ user: updated });
   } catch (error) {
     console.error('Admin update user error:', error);
     res.status(500).json({ error: 'Failed to update user.' });
+  }
+});
+
+app.post('/api/reports', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const actor = req.dbUser!;
+    const { category, message } = req.body as { category?: string; message?: string };
+    const cleanCategory = category?.trim().toLowerCase();
+    const cleanMessage = message?.trim();
+    if (actor.role === 'developer') {
+      res.status(403).json({ error: 'Developer accounts cannot submit user reports.' });
+      return;
+    }
+    if (!['bug', 'account', 'suggestion', 'other'].includes(cleanCategory || '') || !cleanMessage || cleanMessage.length < 10 || cleanMessage.length > 2000) {
+      res.status(400).json({ error: 'Choose a report category and enter a message between 10 and 2,000 characters.' });
+      return;
+    }
+    const [report] = await db
+      .insert(userReports)
+      .values({
+        userId: actor.id,
+        universityId: actor.universityId,
+        category: cleanCategory!,
+        message: cleanMessage,
+      })
+      .returning({ id: userReports.id, createdAt: userReports.createdAt });
+    res.status(201).json({ report, message: 'Your report was sent to the developer.' });
+  } catch (error) {
+    console.error('User report submission error:', error);
+    res.status(500).json({ error: 'Could not submit your report.' });
+  }
+});
+
+app.get('/api/ratings/me', requireAuth, async (req: AuthRequest, res: Response) => {
+  if (req.dbUser!.role === 'developer') {
+    res.status(403).json({ error: 'Developer accounts cannot rate the app.' });
+    return;
+  }
+  try {
+    const [existing] = await db
+      .select({ rating: appRatings.rating })
+      .from(appRatings)
+      .where(eq(appRatings.userId, req.dbUser!.id))
+      .limit(1);
+    res.json({ rating: existing?.rating ?? null });
+  } catch (error) {
+    console.error('Load app rating error:', error);
+    res.status(500).json({ error: 'Could not load your rating.' });
+  }
+});
+
+app.post('/api/ratings', requireAuth, async (req: AuthRequest, res: Response) => {
+  if (req.dbUser!.role === 'developer') {
+    res.status(403).json({ error: 'Developer accounts cannot rate the app.' });
+    return;
+  }
+  const { rating } = req.body as { rating?: number };
+  if (!Number.isInteger(rating) || rating! < 1 || rating! > 5) {
+    res.status(400).json({ error: 'Choose a rating from 1 to 5 stars.' });
+    return;
+  }
+  try {
+    const [saved] = await db
+      .insert(appRatings)
+      .values({ userId: req.dbUser!.id, rating: rating! })
+      .onConflictDoUpdate({
+        target: appRatings.userId,
+        set: { rating: rating!, updatedAt: new Date() },
+      })
+      .returning({ rating: appRatings.rating });
+    res.json({ rating: saved.rating, message: 'Thanks for rating Scholaris.' });
+  } catch (error) {
+    console.error('Save app rating error:', error);
+    res.status(500).json({ error: 'Could not save your rating.' });
+  }
+});
+
+app.get('/api/developer/settings', requireAuth, requireRole('developer'), async (_req: AuthRequest, res: Response) => {
+  try {
+    res.json({ demoLoginEnabled: await isDemoLoginEnabled() });
+  } catch (error) {
+    console.error('Developer platform settings error:', error);
+    res.status(500).json({ error: 'Could not load platform settings.' });
+  }
+});
+
+app.put('/api/developer/settings/demo-login', requireAuth, requireRole('developer'), async (req: AuthRequest, res: Response) => {
+  const { enabled } = req.body as { enabled?: boolean };
+  if (typeof enabled !== 'boolean') {
+    res.status(400).json({ error: 'Mock login setting must be a boolean.' });
+    return;
+  }
+  try {
+    await db
+      .insert(platformSettings)
+      .values({ key: DEMO_LOGIN_SETTING_KEY, value: String(enabled), updatedAt: new Date() })
+      .onConflictDoUpdate({
+        target: platformSettings.key,
+        set: { value: String(enabled), updatedAt: new Date() },
+      });
+    res.json({ demoLoginEnabled: enabled });
+  } catch (error) {
+    console.error('Update mock login setting error:', error);
+    res.status(500).json({ error: 'Could not update mock login setting.' });
+  }
+});
+
+app.get('/api/developer/metrics', requireAuth, requireRole('developer'), async (_req: AuthRequest, res: Response) => {
+  try {
+    const now = Date.now();
+    const dayAgo = new Date(now - 24 * 60 * 60 * 1000);
+    const onlineSince = new Date(now - 5 * 60 * 1000);
+    const [
+      [userCount],
+      [bannedCount],
+      [universityCount],
+      [apiCallsToday],
+      [aiCallsToday],
+      [sandboxApiCallsToday],
+      [ratingSummary],
+      [openReports],
+      [courseRows],
+      [recordRows],
+      [attendanceRows],
+      [eventRows],
+      onlineRows,
+      routeRows,
+    ] = await Promise.all([
+      db.select({ value: count() }).from(users).where(and(eq(users.isDemo, false), ne(users.role, 'developer'))),
+      db.select({ value: count() }).from(users).where(and(eq(users.isActive, false), eq(users.isDemo, false), ne(users.role, 'developer'))),
+      db.select({ value: count() }).from(universities).where(eq(universities.isDemo, false)),
+      db.select({ value: count() }).from(apiUsageEvents).where(gte(apiUsageEvents.createdAt, dayAgo)),
+      db.select({ value: count() }).from(apiUsageEvents).where(and(gte(apiUsageEvents.createdAt, dayAgo), like(apiUsageEvents.path, '/api/ai/%'))),
+      db.select({ value: count() })
+        .from(apiUsageEvents)
+        .innerJoin(users, eq(apiUsageEvents.userId, users.id))
+        .where(and(gte(apiUsageEvents.createdAt, dayAgo), eq(users.isDemo, true))),
+      db.select({ count: count(), average: avg(appRatings.rating) }).from(appRatings),
+      db.select({ value: count() }).from(userReports),
+      db.select({ value: count() }).from(courses),
+      db.select({ value: count() }).from(academicRecords),
+      db.select({ value: count() }).from(attendance),
+      db.select({ value: count() }).from(apiUsageEvents),
+      db.select({ userId: apiUsageEvents.userId })
+        .from(apiUsageEvents)
+        .innerJoin(users, eq(apiUsageEvents.userId, users.id))
+        .where(and(
+          gte(apiUsageEvents.createdAt, onlineSince),
+          isNotNull(apiUsageEvents.userId),
+          eq(users.isDemo, false),
+        ))
+        .groupBy(apiUsageEvents.userId),
+      db.select({ path: apiUsageEvents.path, requests: count() })
+        .from(apiUsageEvents)
+        .where(gte(apiUsageEvents.createdAt, dayAgo))
+        .groupBy(apiUsageEvents.path)
+        .orderBy(desc(count()))
+        .limit(8),
+    ]);
+    const databaseSizeResult = await db.execute(sql`SELECT pg_database_size(current_database()) AS bytes`);
+    const databaseSizeBytes = Number(databaseSizeResult.rows[0]?.['bytes'] ?? 0);
+
+    res.json({
+      metrics: {
+        users: userCount.value,
+        bannedUsers: bannedCount.value,
+        universities: universityCount.value,
+        onlineUsers: onlineRows.length,
+        apiRequests24h: apiCallsToday.value,
+        aiRequests24h: aiCallsToday.value,
+        sandboxApiRequests24h: sandboxApiCallsToday.value,
+        ratingCount: ratingSummary.count,
+        averageRating: Number(ratingSummary.average ?? 0),
+        openReports: openReports.value,
+        databaseRecords: courseRows.value + recordRows.value + attendanceRows.value + eventRows.value,
+        databaseSizeBytes,
+      },
+      busiestApiRoutes: routeRows,
+    });
+  } catch (error) {
+    console.error('Developer metrics error:', error);
+    res.status(500).json({ error: 'Could not load developer metrics.' });
+  }
+});
+
+app.get('/api/developer/users', requireAuth, requireRole('developer'), async (_req: AuthRequest, res: Response) => {
+  try {
+    const rows = await db
+      .select({
+        id: users.id,
+        email: users.email,
+        fullName: users.fullName,
+        role: users.role,
+        isActive: users.isActive,
+        createdAt: users.createdAt,
+        universityName: universities.name,
+      })
+      .from(users)
+      .leftJoin(universities, eq(users.universityId, universities.id))
+      .where(eq(users.isDemo, false))
+      .orderBy(desc(users.createdAt))
+      .limit(500);
+    res.json({ users: rows.filter((user) => user.role !== 'developer') });
+  } catch (error) {
+    console.error('Developer users error:', error);
+    res.status(500).json({ error: 'Could not load users.' });
+  }
+});
+
+app.put('/api/developer/users/:id', requireAuth, requireRole('developer'), async (req: AuthRequest, res: Response) => {
+  try {
+    const targetId = Number(req.params.id);
+    const { isActive } = req.body as { isActive?: boolean };
+    if (!Number.isInteger(targetId) || typeof isActive !== 'boolean') {
+      res.status(400).json({ error: 'A valid user ID and active state are required.' });
+      return;
+    }
+    const [target] = await db.select().from(users).where(eq(users.id, targetId)).limit(1);
+    if (!target || target.isDemo || target.role === 'developer' || target.id === req.dbUser!.id) {
+      res.status(404).json({ error: 'User not found or cannot be managed.' });
+      return;
+    }
+    const [updated] = await db
+      .update(users)
+      .set({ isActive, updatedAt: new Date() })
+      .where(eq(users.id, targetId))
+      .returning({ id: users.id, isActive: users.isActive });
+    res.json({ user: updated });
+  } catch (error) {
+    console.error('Developer user update error:', error);
+    res.status(500).json({ error: 'Could not update user status.' });
+  }
+});
+
+app.get('/api/developer/reports', requireAuth, requireRole('developer'), async (_req: AuthRequest, res: Response) => {
+  try {
+    const reports = await db
+      .select({
+        id: userReports.id,
+        category: userReports.category,
+        message: userReports.message,
+        createdAt: userReports.createdAt,
+        reporterName: users.fullName,
+        reporterEmail: users.email,
+        universityName: universities.name,
+      })
+      .from(userReports)
+      .innerJoin(users, eq(userReports.userId, users.id))
+      .leftJoin(universities, eq(userReports.universityId, universities.id))
+      .orderBy(desc(userReports.createdAt))
+      .limit(500);
+    res.json({ reports });
+  } catch (error) {
+    console.error('Developer reports error:', error);
+    res.status(500).json({ error: 'Could not load reports.' });
+  }
+});
+
+app.delete('/api/developer/reports', requireAuth, requireRole('developer'), async (_req: AuthRequest, res: Response) => {
+  try {
+    const removed = await db.delete(userReports).returning({ id: userReports.id });
+    res.json({ cleared: removed.length });
+  } catch (error) {
+    console.error('Developer report clear error:', error);
+    res.status(500).json({ error: 'Could not clear reports.' });
   }
 });
 
@@ -1382,7 +2055,7 @@ app.post('/api/ai/admission/live-lookup', requireAuth, async (req: AuthRequest, 
 // ==========================================
 // MODULE 3: STUDENT PERFORMANCE PREDICTION
 // ==========================================
-app.post('/api/ai/performance/predict', requireAuth, async (req: AuthRequest, res: Response) => {
+app.post('/api/ai/performance/predict', requireAuth, requireUniversity, async (req: AuthRequest, res: Response) => {
   try {
     await ensureSeeded();
     const actor = req.dbUser!;
@@ -1527,7 +2200,7 @@ app.post('/api/ai/performance/predict', requireAuth, async (req: AuthRequest, re
   }
 });
 
-app.get('/api/ai/performance/:student_id', requireAuth, async (req: AuthRequest, res: Response) => {
+app.get('/api/ai/performance/:student_id', requireAuth, requireUniversity, async (req: AuthRequest, res: Response) => {
   try {
     const studentId = Number(req.params.student_id);
     if (!(await canAccessStudent(req.dbUser!, studentId))) {
@@ -1961,6 +2634,7 @@ app.post('/api/ai/interview/start', requireAuth, async (req: AuthRequest, res: R
 });
 
 app.post('/api/ai/interview/answer', requireAuth, async (req: AuthRequest, res: Response) => {
+  const signal = getClientAbortSignal(req, res);
   try {
     const { sessionId, questionId, answerText } = req.body as {
       sessionId?: number;
@@ -1999,7 +2673,9 @@ app.post('/api/ai/interview/answer', requireAuth, async (req: AuthRequest, res: 
       questionText: question.questionText,
       idealPoints: question.idealPoints,
       answerText: answerText.trim(),
+      signal,
     });
+    if (signal.aborted) return;
 
     const [savedResponse] = await db
       .insert(interviewResponses)
@@ -2043,6 +2719,7 @@ app.post('/api/ai/interview/answer', requireAuth, async (req: AuthRequest, res: 
       spokenReview: evaluation.spokenReview || evaluation.feedback,
     });
   } catch (error: unknown) {
+    if (signal.aborted) return;
     const msg = error instanceof Error ? error.message : 'Failed to evaluate interview response.';
     res.status(502).json({ error: msg });
   }
@@ -2059,6 +2736,39 @@ app.get('/api/ai/interview/sessions', requireAuth, async (req: AuthRequest, res:
   } catch (error) {
     console.error('Get interview sessions error:', error);
     res.status(500).json({ error: 'Failed to load interview sessions.' });
+  }
+});
+
+app.delete('/api/ai/interview/sessions/:id', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const sessionId = Number(req.params.id);
+    if (!Number.isInteger(sessionId) || sessionId < 1) {
+      res.status(400).json({ error: 'Invalid interview session ID.' });
+      return;
+    }
+
+    const deleted = await db.transaction(async (tx) => {
+      const [session] = await tx
+        .select({ id: interviewSessions.id })
+        .from(interviewSessions)
+        .where(and(eq(interviewSessions.id, sessionId), eq(interviewSessions.userId, req.dbUser!.id)))
+        .limit(1);
+      if (!session) return false;
+
+      await tx.delete(interviewResponses).where(eq(interviewResponses.sessionId, sessionId));
+      await tx.delete(interviewQuestions).where(eq(interviewQuestions.sessionId, sessionId));
+      await tx.delete(interviewSessions).where(eq(interviewSessions.id, sessionId));
+      return true;
+    });
+
+    if (!deleted) {
+      res.status(404).json({ error: 'Interview session not found.' });
+      return;
+    }
+    res.json({ message: 'Interview session deleted.' });
+  } catch (error) {
+    console.error('Delete interview session error:', error);
+    res.status(500).json({ error: 'Failed to delete interview session.' });
   }
 });
 
@@ -2173,12 +2883,18 @@ app.post('/api/ai/voice-assistant', requireAuth, async (req: AuthRequest, res: R
       ]);
 
       if (studentProf) {
-        academicSnapshot.profile = {
-          cgpa: studentProf.cgpa,
-          semester: studentProf.semester,
-          targetCareer: studentProf.targetCareer,
-          skills: studentProf.skills,
+        const profileSnapshot = {
+          ...(studentProf.cgpa > 0 ? { cgpa: studentProf.cgpa } : {}),
+          ...(studentProf.semester > 0 ? { semester: studentProf.semester } : {}),
+          ...(studentProf.targetCareer ? { targetCareer: studentProf.targetCareer } : {}),
+          ...(studentProf.targetDegree ? { targetDegree: studentProf.targetDegree } : {}),
+          ...(studentProf.collegeName ? { collegeName: studentProf.collegeName } : {}),
+          ...(studentProf.department ? { department: studentProf.department } : {}),
+          ...(studentProf.skills?.length ? { skills: studentProf.skills } : {}),
         };
+        if (Object.keys(profileSnapshot).length > 0) {
+          academicSnapshot.profile = profileSnapshot;
+        }
       }
       if (studentAttendance.length > 0) {
         const present = studentAttendance.filter((a) => a.status === 'present').length;
@@ -2250,11 +2966,16 @@ app.post('/api/ai/voice-assistant', requireAuth, async (req: AuthRequest, res: R
           finalFeedback: s.finalFeedback,
         }));
       }
-      const [studentQuizAttempts, activeQuizRows, recentPractice] = await Promise.all([
+      const [studentQuizAttempts, recentPractice] = await Promise.all([
         db.select().from(quizAttempts).where(eq(quizAttempts.studentUserId, actor.id)).orderBy(desc(quizAttempts.submittedAt)).limit(5),
-        db.select({ id: quizzes.id, title: quizzes.title }).from(quizzes).where(eq(quizzes.status, 'active')),
         db.select({ subject: practiceTests.subject, percentage: practiceTests.percentage, status: practiceTests.status }).from(practiceTests).where(eq(practiceTests.userId, actor.id)).orderBy(desc(practiceTests.createdAt)).limit(5),
       ]);
+      const activeQuizRows = actor.universityId === null
+        ? []
+        : await db.select({ id: quizzes.id, title: quizzes.title })
+            .from(quizzes)
+            .innerJoin(courses, eq(quizzes.courseId, courses.id))
+            .where(and(eq(quizzes.status, 'active'), eq(courses.universityId, actor.universityId)));
       academicSnapshot.quizzesSummary = {
         liveQuizzesAvailable: activeQuizRows.map((q) => q.title),
         completedQuizzes: studentQuizAttempts.length,
@@ -2265,12 +2986,29 @@ app.post('/api/ai/voice-assistant', requireAuth, async (req: AuthRequest, res: R
       if (recentPractice.length > 0) {
         academicSnapshot.recentPracticeTests = recentPractice;
       }
-    } else {
+    } else if (actor.role === 'developer') {
       const [[courseTotal], [studentTotal], [quizTotal], [activeQuizTotal]] = await Promise.all([
         db.select({ value: count() }).from(courses),
         db.select({ value: count() }).from(studentProfiles),
         db.select({ value: count() }).from(quizzes),
         db.select({ value: count() }).from(quizzes).where(eq(quizzes.status, 'active')),
+      ]);
+      academicSnapshot.totalCourses = courseTotal?.value ?? 0;
+      academicSnapshot.totalStudents = studentTotal?.value ?? 0;
+      academicSnapshot.totalQuizzes = quizTotal?.value ?? 0;
+      academicSnapshot.activeQuizzes = activeQuizTotal?.value ?? 0;
+    } else if (actor.universityId !== null) {
+      const [[courseTotal], [studentTotal], [quizTotal], [activeQuizTotal]] = await Promise.all([
+        db.select({ value: count() }).from(courses).where(eq(courses.universityId, getUniversityId(actor))),
+        db.select({ value: count() }).from(studentProfiles)
+          .innerJoin(users, eq(studentProfiles.userId, users.id))
+          .where(eq(users.universityId, getUniversityId(actor))),
+        db.select({ value: count() }).from(quizzes)
+          .innerJoin(courses, eq(quizzes.courseId, courses.id))
+          .where(eq(courses.universityId, getUniversityId(actor))),
+        db.select({ value: count() }).from(quizzes)
+          .innerJoin(courses, eq(quizzes.courseId, courses.id))
+          .where(and(eq(quizzes.status, 'active'), eq(courses.universityId, getUniversityId(actor)))),
       ]);
       academicSnapshot.totalCourses = courseTotal?.value ?? 0;
       academicSnapshot.totalStudents = studentTotal?.value ?? 0;
@@ -2298,29 +3036,34 @@ app.post('/api/ai/voice-assistant', requireAuth, async (req: AuthRequest, res: R
 });
 
 app.post('/api/ai/voice-tts', requireAuth, async (req: AuthRequest, res: Response) => {
+  const signal = getClientAbortSignal(req, res);
   try {
     const { text } = req.body as { text?: string };
     if (!text || !text.trim()) {
       res.status(400).json({ error: 'Text is required for speech synthesis.' });
       return;
     }
-    const tts = await synthesizeVoiceSpeechAI(text);
+    const tts = await synthesizeVoiceSpeechAI(text, signal);
+    if (signal.aborted) return;
     res.json({ audioBase64: tts?.audioBase64 ?? null, mimeType: tts?.mimeType ?? null });
   } catch {
-    res.json({ audioBase64: null, mimeType: null });
+    if (!signal.aborted) res.json({ audioBase64: null, mimeType: null });
   }
 });
 
 app.post('/api/ai/voice-transcribe', requireAuth, async (req: AuthRequest, res: Response) => {
+  const signal = getClientAbortSignal(req, res);
   try {
     const { audioBase64, mimeType } = req.body as { audioBase64?: string; mimeType?: string };
     if (!audioBase64) {
       res.status(400).json({ error: 'Audio payload is required.' });
       return;
     }
-    const text = await transcribeVoiceAudioAI(audioBase64, mimeType || 'audio/webm');
+    const text = await transcribeVoiceAudioAI(audioBase64, mimeType || 'audio/webm', signal);
+    if (signal.aborted) return;
     res.json({ text });
   } catch (error: unknown) {
+    if (signal.aborted) return;
     const msg = error instanceof Error ? error.message : 'Audio transcription failed.';
     res.status(502).json({ error: msg });
   }
@@ -2329,7 +3072,7 @@ app.post('/api/ai/voice-transcribe', requireAuth, async (req: AuthRequest, res: 
 // ==========================================
 // MODULE 8: FACULTY QUIZZES, BULK ATTENDANCE & REPORTS
 // ==========================================
-app.get('/api/attendance/course/:courseId', requireAuth, requireRole('faculty', 'admin'), async (req: AuthRequest, res: Response) => {
+app.get('/api/attendance/course/:courseId', requireAuth, requireUniversity, requireRole('faculty', 'admin'), async (req: AuthRequest, res: Response) => {
   try {
     await ensureSeeded();
     const courseId = Number(req.params.courseId);
@@ -2339,7 +3082,11 @@ app.get('/api/attendance/course/:courseId', requireAuth, requireRole('faculty', 
       return;
     }
 
-    const [course] = await db.select().from(courses).where(eq(courses.id, courseId)).limit(1);
+    const [course] = await db
+      .select()
+      .from(courses)
+      .where(and(eq(courses.id, courseId), eq(courses.universityId, getUniversityId(req.dbUser!))))
+      .limit(1);
     if (!course) {
       res.status(404).json({ error: 'Course not found.' });
       return;
@@ -2360,13 +3107,15 @@ app.get('/api/attendance/course/:courseId', requireAuth, requireRole('faculty', 
       .from(enrollments)
       .innerJoin(users, eq(enrollments.studentUserId, users.id))
       .innerJoin(studentProfiles, eq(users.id, studentProfiles.userId))
-      .where(eq(enrollments.courseId, courseId));
+      .where(and(eq(enrollments.courseId, courseId), eq(users.universityId, getUniversityId(req.dbUser!))));
 
-    const courseAttendance = await db
+    const rawAttendance = await db
       .select()
       .from(attendance)
       .where(eq(attendance.courseId, courseId))
       .orderBy(desc(attendance.date));
+    const rosterIds = new Set(enrolledStudents.map((student) => student.userId));
+    const courseAttendance = rawAttendance.filter((record) => rosterIds.has(record.studentUserId));
 
     const roster = enrolledStudents.map((st) => {
       const stAtt = courseAttendance.filter((a) => a.studentUserId === st.userId);
@@ -2389,7 +3138,7 @@ app.get('/api/attendance/course/:courseId', requireAuth, requireRole('faculty', 
   }
 });
 
-app.post('/api/attendance/bulk', requireAuth, requireRole('faculty', 'admin'), async (req: AuthRequest, res: Response) => {
+app.post('/api/attendance/bulk', requireAuth, requireUniversity, requireRole('faculty', 'admin'), async (req: AuthRequest, res: Response) => {
   try {
     const actor = req.dbUser!;
     const { courseId, date, entries } = req.body as {
@@ -2404,7 +3153,11 @@ app.post('/api/attendance/bulk', requireAuth, requireRole('faculty', 'admin'), a
     }
 
     const numericCourseId = Number(courseId);
-    const [course] = await db.select().from(courses).where(eq(courses.id, numericCourseId)).limit(1);
+    const [course] = await db
+      .select()
+      .from(courses)
+      .where(and(eq(courses.id, numericCourseId), eq(courses.universityId, getUniversityId(actor))))
+      .limit(1);
     if (!course) {
       res.status(404).json({ error: 'Course not found.' });
       return;
@@ -2459,7 +3212,7 @@ app.post('/api/attendance/bulk', requireAuth, requireRole('faculty', 'admin'), a
   }
 });
 
-app.get('/api/quizzes', requireAuth, async (req: AuthRequest, res: Response) => {
+app.get('/api/quizzes', requireAuth, requireUniversity, async (req: AuthRequest, res: Response) => {
   try {
     await ensureSeeded();
     const actor = req.dbUser!;
@@ -2485,6 +3238,7 @@ app.get('/api/quizzes', requireAuth, async (req: AuthRequest, res: Response) => 
       .from(quizzes)
       .innerJoin(courses, eq(quizzes.courseId, courses.id))
       .innerJoin(users, eq(quizzes.createdBy, users.id))
+      .where(and(eq(courses.universityId, getUniversityId(actor)), eq(users.universityId, getUniversityId(actor))))
       .orderBy(desc(quizzes.createdAt));
 
     if (actor.role === 'faculty' || actor.role === 'admin') {
@@ -2492,7 +3246,16 @@ app.get('/api/quizzes', requireAuth, async (req: AuthRequest, res: Response) => 
       const quizIds = visible.map((q) => q.id);
       const attempts =
         quizIds.length > 0
-          ? await db.select().from(quizAttempts).where(inArray(quizAttempts.quizId, quizIds))
+          ? await db
+              .select({
+                id: quizAttempts.id,
+                quizId: quizAttempts.quizId,
+                studentUserId: quizAttempts.studentUserId,
+                percentage: quizAttempts.percentage,
+              })
+              .from(quizAttempts)
+              .innerJoin(users, eq(quizAttempts.studentUserId, users.id))
+              .where(and(inArray(quizAttempts.quizId, quizIds), eq(users.universityId, getUniversityId(actor))))
           : [];
 
       const enriched = visible.map((q) => {
@@ -2545,7 +3308,7 @@ app.get('/api/quizzes', requireAuth, async (req: AuthRequest, res: Response) => 
   }
 });
 
-app.post('/api/ai/quizzes/draft', requireAuth, requireRole('faculty', 'admin'), async (req: AuthRequest, res: Response) => {
+app.post('/api/ai/quizzes/draft', requireAuth, requireUniversity, requireRole('faculty', 'admin'), async (req: AuthRequest, res: Response) => {
   try {
     const { courseId, topic, questionCount, difficulty } = req.body as {
       courseId?: number;
@@ -2559,8 +3322,16 @@ app.post('/api/ai/quizzes/draft', requireAuth, requireRole('faculty', 'admin'), 
     }
     let courseTitle = 'University Course';
     if (courseId) {
-      const [c] = await db.select().from(courses).where(eq(courses.id, Number(courseId))).limit(1);
-      if (c) courseTitle = `${c.code} - ${c.title}`;
+      const [c] = await db
+        .select()
+        .from(courses)
+        .where(and(eq(courses.id, Number(courseId)), eq(courses.universityId, getUniversityId(req.dbUser!))))
+        .limit(1);
+      if (!c) {
+        res.status(404).json({ error: 'Course not found in your university.' });
+        return;
+      }
+      courseTitle = `${c.code} - ${c.title}`;
     }
     const questions = await runFacultyQuizDraftAI({
       courseTitle,
@@ -2575,7 +3346,7 @@ app.post('/api/ai/quizzes/draft', requireAuth, requireRole('faculty', 'admin'), 
   }
 });
 
-app.post('/api/quizzes', requireAuth, requireRole('faculty', 'admin'), async (req: AuthRequest, res: Response) => {
+app.post('/api/quizzes', requireAuth, requireUniversity, requireRole('faculty', 'admin'), async (req: AuthRequest, res: Response) => {
   try {
     const actor = req.dbUser!;
     const { title, description, courseId, timeLimitMinutes, status, questions } = req.body as {
@@ -2600,7 +3371,11 @@ app.post('/api/quizzes', requireAuth, requireRole('faculty', 'admin'), async (re
     }
 
     const numericCourseId = Number(courseId);
-    const [course] = await db.select().from(courses).where(eq(courses.id, numericCourseId)).limit(1);
+    const [course] = await db
+      .select()
+      .from(courses)
+      .where(and(eq(courses.id, numericCourseId), eq(courses.universityId, getUniversityId(actor))))
+      .limit(1);
     if (!course) {
       res.status(404).json({ error: 'Selected course not found.' });
       return;
@@ -2652,7 +3427,8 @@ app.post('/api/quizzes', requireAuth, requireRole('faculty', 'admin'), async (re
       const enrolled = await db
         .select({ studentUserId: enrollments.studentUserId })
         .from(enrollments)
-        .where(eq(enrollments.courseId, numericCourseId));
+        .innerJoin(users, eq(enrollments.studentUserId, users.id))
+        .where(and(eq(enrollments.courseId, numericCourseId), eq(users.universityId, getUniversityId(actor))));
       for (const row of enrolled) {
         await db.insert(notifications).values({
           userId: row.studentUserId,
@@ -2670,7 +3446,7 @@ app.post('/api/quizzes', requireAuth, requireRole('faculty', 'admin'), async (re
   }
 });
 
-app.put('/api/quizzes/:id/status', requireAuth, requireRole('faculty', 'admin'), async (req: AuthRequest, res: Response) => {
+app.put('/api/quizzes/:id/status', requireAuth, requireUniversity, requireRole('faculty', 'admin'), async (req: AuthRequest, res: Response) => {
   try {
     const actor = req.dbUser!;
     const quizId = Number(req.params.id);
@@ -2684,6 +3460,15 @@ app.put('/api/quizzes/:id/status', requireAuth, requireRole('faculty', 'admin'),
     const [existing] = await db.select().from(quizzes).where(eq(quizzes.id, quizId)).limit(1);
     if (!existing) {
       res.status(404).json({ error: 'Quiz not found.' });
+      return;
+    }
+    const [existingCourse] = await db
+      .select({ id: courses.id })
+      .from(courses)
+      .where(and(eq(courses.id, existing.courseId), eq(courses.universityId, getUniversityId(actor))))
+      .limit(1);
+    if (!existingCourse) {
+      res.status(404).json({ error: 'Quiz not found in your university.' });
       return;
     }
     if (actor.role === 'faculty' && existing.createdBy !== actor.id) {
@@ -2708,7 +3493,8 @@ app.put('/api/quizzes/:id/status', requireAuth, requireRole('faculty', 'admin'),
       const enrolled = await db
         .select({ studentUserId: enrollments.studentUserId })
         .from(enrollments)
-        .where(eq(enrollments.courseId, existing.courseId));
+        .innerJoin(users, eq(enrollments.studentUserId, users.id))
+        .where(and(eq(enrollments.courseId, existing.courseId), eq(users.universityId, getUniversityId(actor))));
       for (const row of enrolled) {
         await db.insert(notifications).values({
           userId: row.studentUserId,
@@ -2726,7 +3512,7 @@ app.put('/api/quizzes/:id/status', requireAuth, requireRole('faculty', 'admin'),
   }
 });
 
-app.post('/api/quizzes/:id/submit', requireAuth, async (req: AuthRequest, res: Response) => {
+app.post('/api/quizzes/:id/submit', requireAuth, requireUniversity, async (req: AuthRequest, res: Response) => {
   try {
     const actor = req.dbUser!;
     const quizId = Number(req.params.id);
@@ -2737,7 +3523,16 @@ app.post('/api/quizzes/:id/submit', requireAuth, async (req: AuthRequest, res: R
       return;
     }
 
-    const [quiz] = await db.select().from(quizzes).where(eq(quizzes.id, quizId)).limit(1);
+    if (actor.role !== 'student') {
+      res.status(403).json({ error: 'Only students can submit quiz attempts.' });
+      return;
+    }
+    const [quiz] = await db
+      .select({ id: quizzes.id, title: quizzes.title, courseId: quizzes.courseId, createdBy: quizzes.createdBy, status: quizzes.status, timeLimitMinutes: quizzes.timeLimitMinutes, questions: quizzes.questions })
+      .from(quizzes)
+      .innerJoin(courses, eq(quizzes.courseId, courses.id))
+      .where(and(eq(quizzes.id, quizId), eq(courses.universityId, getUniversityId(actor))))
+      .limit(1);
     if (!quiz) {
       res.status(404).json({ error: 'Quiz not found.' });
       return;
@@ -2829,7 +3624,7 @@ app.post('/api/quizzes/:id/submit', requireAuth, async (req: AuthRequest, res: R
   }
 });
 
-app.get('/api/quizzes/:id/results', requireAuth, requireRole('faculty', 'admin'), async (req: AuthRequest, res: Response) => {
+app.get('/api/quizzes/:id/results', requireAuth, requireUniversity, requireRole('faculty', 'admin'), async (req: AuthRequest, res: Response) => {
   try {
     const actor = req.dbUser!;
     const quizId = Number(req.params.id);
@@ -2856,7 +3651,7 @@ app.get('/api/quizzes/:id/results', requireAuth, requireRole('faculty', 'admin')
       })
       .from(quizzes)
       .innerJoin(courses, eq(quizzes.courseId, courses.id))
-      .where(eq(quizzes.id, quizId))
+      .where(and(eq(quizzes.id, quizId), eq(courses.universityId, getUniversityId(actor))))
       .limit(1);
 
     if (!quiz) {
@@ -2886,7 +3681,7 @@ app.get('/api/quizzes/:id/results', requireAuth, requireRole('faculty', 'admin')
       .from(quizAttempts)
       .innerJoin(users, eq(quizAttempts.studentUserId, users.id))
       .leftJoin(studentProfiles, eq(users.id, studentProfiles.userId))
-      .where(eq(quizAttempts.quizId, quizId))
+      .where(and(eq(quizAttempts.quizId, quizId), eq(users.universityId, getUniversityId(actor))))
       .orderBy(desc(quizAttempts.submittedAt));
 
     const pcts = attempts.map((a) => a.percentage);
@@ -2925,7 +3720,7 @@ app.get('/api/quizzes/:id/results', requireAuth, requireRole('faculty', 'admin')
   }
 });
 
-app.get('/api/faculty/reports', requireAuth, requireRole('faculty', 'admin'), async (req: AuthRequest, res: Response) => {
+app.get('/api/faculty/reports', requireAuth, requireUniversity, requireRole('faculty', 'admin'), async (req: AuthRequest, res: Response) => {
   try {
     await ensureSeeded();
     const actor = req.dbUser!;
@@ -2946,17 +3741,37 @@ app.get('/api/faculty/reports', requireAuth, requireRole('faculty', 'admin'), as
 
     const students =
       actor.role === 'faculty'
-        ? await baseStudents.where(eq(studentProfiles.assignedFacultyId, actor.id))
-        : await baseStudents;
-
-    const [allAtt, allRecords, allQuizzes, allAttempts] = await Promise.all([
-      db.select().from(attendance),
-      db.select().from(academicRecords),
+        ? await baseStudents.where(and(eq(users.universityId, getUniversityId(actor)), eq(studentProfiles.assignedFacultyId, actor.id)))
+        : await baseStudents.where(eq(users.universityId, getUniversityId(actor)));
+    const studentIds = students.map((student) => student.userId);
+    const allAtt = studentIds.length
+      ? await db.select().from(attendance).where(inArray(attendance.studentUserId, studentIds))
+      : [];
+    const allRecords = studentIds.length
+      ? await db.select().from(academicRecords).where(inArray(academicRecords.studentUserId, studentIds))
+      : [];
+    const quizQuery = db
+      .select({
+        id: quizzes.id,
+        title: quizzes.title,
+        status: quizzes.status,
+        questions: quizzes.questions,
+      })
+      .from(quizzes)
+      .innerJoin(courses, eq(quizzes.courseId, courses.id));
+    const allQuizzes =
       actor.role === 'faculty'
-        ? db.select().from(quizzes).where(eq(quizzes.createdBy, actor.id)).orderBy(desc(quizzes.createdAt))
-        : db.select().from(quizzes).orderBy(desc(quizzes.createdAt)),
-      db.select().from(quizAttempts),
-    ]);
+        ? await quizQuery
+            .where(and(eq(courses.universityId, getUniversityId(actor)), eq(quizzes.createdBy, actor.id)))
+            .orderBy(desc(quizzes.createdAt))
+        : await quizQuery.where(eq(courses.universityId, getUniversityId(actor))).orderBy(desc(quizzes.createdAt));
+    const quizIds = allQuizzes.map((quiz) => quiz.id);
+    const allAttempts = studentIds.length && quizIds.length
+      ? await db
+          .select()
+          .from(quizAttempts)
+          .where(and(inArray(quizAttempts.studentUserId, studentIds), inArray(quizAttempts.quizId, quizIds)))
+      : [];
 
     const studentReports = students.map((st) => {
       const stAtt = allAtt.filter((a) => a.studentUserId === st.userId);
@@ -3206,12 +4021,18 @@ async function startServer() {
   const isProd = process.env['NODE_ENV'] === 'production';
 
   if (!isProd) {
+    app.use('/api', (_req: Request, res: Response) => {
+      res.status(404).json({ error: 'API endpoint not found. Restart the latest Scholaris server.' });
+    });
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else {
+    app.use('/api', (_req: Request, res: Response) => {
+      res.status(404).json({ error: 'API endpoint not found. Deploy the latest Scholaris server.' });
+    });
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {

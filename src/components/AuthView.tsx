@@ -1,23 +1,25 @@
 import { useState, type FormEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { ArrowLeft, KeyRound, Mail, ShieldCheck, UserPlus } from 'lucide-react';
+import { ArrowLeft, Code2, KeyRound, Mail, ShieldCheck, UserPlus } from 'lucide-react';
 import { signInWithGoogle, setMemoryToken } from '../lib/firebase.ts';
 import { EASE_SETTLE, SpringTabs } from './ui/MotionPrimitives.tsx';
 
 interface AuthViewProps {
   onBack: () => void;
   onAuthenticated: () => Promise<void>;
+  demoLoginEnabled: boolean;
 }
 
-type AuthMode = 'login' | 'register' | 'forgot';
+type AuthMode = 'login' | 'register' | 'developer' | 'forgot';
 
-export function AuthView({ onBack, onAuthenticated }: AuthViewProps) {
+export function AuthView({ onBack, onAuthenticated, demoLoginEnabled }: AuthViewProps) {
   const [mode, setMode] = useState<AuthMode>('login');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [fullName, setFullName] = useState('');
-  const [role, setRole] = useState<'student' | 'faculty'>('student');
-  const [department, setDepartment] = useState('Computer Science & Engineering');
+  const [role, setRole] = useState<'student' | 'faculty' | 'admin'>('student');
+  const [institutionName, setInstitutionName] = useState('');
+  const [joinCode, setJoinCode] = useState('');
   const [resetCode, setResetCode] = useState('');
   const [previewResetCode, setPreviewResetCode] = useState<string | null>(null);
   const [newPassword, setNewPassword] = useState('');
@@ -40,6 +42,7 @@ export function AuthView({ onBack, onAuthenticated }: AuthViewProps) {
   }
 
   async function handleDemoAccess(demoRole: 'student' | 'faculty' | 'admin') {
+    if (!demoLoginEnabled) return;
     setError(null);
     setLoading(true);
     try {
@@ -75,11 +78,27 @@ export function AuthView({ onBack, onAuthenticated }: AuthViewProps) {
         if (!res.ok) throw new Error(data.error || 'Invalid credentials.');
         setMemoryToken(data.token);
         await onAuthenticated();
+      } else if (mode === 'developer') {
+        const res = await fetch('/api/auth/developer-login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email, password }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Developer sign-in failed.');
+        setMemoryToken(data.token);
+        await onAuthenticated();
       } else if (mode === 'register') {
         const res = await fetch('/api/auth/register', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email, password, fullName, role, department }),
+          body: JSON.stringify({
+            email,
+            password,
+            fullName,
+            role,
+            ...(role === 'admin' ? { institutionName } : { joinCode }),
+          }),
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Registration failed.');
@@ -127,6 +146,7 @@ export function AuthView({ onBack, onAuthenticated }: AuthViewProps) {
           onClick={onBack}
           className="inline-flex items-center gap-1.5 text-sm font-medium text-[#475569] hover:text-[#0F172A] dark:text-[#94A3B8] dark:hover:text-white mb-6"
         >
+          <img src="/scholaris-logo.png" alt="" className="h-5 w-5 rounded object-contain" />
           <ArrowLeft className="h-4 w-4" />
           Back to Scholaris
         </motion.button>
@@ -147,14 +167,23 @@ export function AuthView({ onBack, onAuthenticated }: AuthViewProps) {
                 transition={{ duration: 0.16, ease: EASE_SETTLE }}
                 className="font-display text-2xl font-bold text-[#0F172A] dark:text-[#F8FAFC]"
               >
-                {mode === 'login' ? 'Sign In to Scholaris' : mode === 'register' ? 'Create Your Account' : 'Reset Password'}
+                {mode === 'login'
+                  ? 'Sign In to Scholaris'
+                  : mode === 'register'
+                    ? 'Create Your Account'
+                    : mode === 'developer'
+                      ? 'Developer Sign In'
+                      : 'Reset Password'}
               </motion.h1>
             </AnimatePresence>
             <p className="mt-1 text-sm text-[#475569] dark:text-[#94A3B8]">
-              Role-scoped access for Students, Faculty, and Administrators.
+              {mode === 'developer'
+                ? 'Private developer access. There is no public developer registration.'
+                : 'University-scoped access for students, faculty, and administrators.'}
             </p>
           </div>
 
+          {mode !== 'developer' && mode !== 'forgot' && <>
           {/* Primary Google Sign-In */}
           <motion.button
             type="button"
@@ -174,6 +203,7 @@ export function AuthView({ onBack, onAuthenticated }: AuthViewProps) {
             <span>or use email credentials</span>
             <div className="h-px flex-1 bg-[#E2E8F0] dark:bg-[#1E293B]" />
           </div>
+          </>}
 
           {/* Mode Tabs with Spring Indicator */}
           <div className="mb-5">
@@ -184,10 +214,11 @@ export function AuthView({ onBack, onAuthenticated }: AuthViewProps) {
                 setMode(next);
                 setError(null);
               }}
-              className="w-full grid grid-cols-3"
+              className="w-full grid grid-cols-4"
               tabs={[
                 { id: 'login', label: 'Sign In' },
                 { id: 'register', label: 'Register' },
+                { id: 'developer', label: 'Developer' },
                 { id: 'forgot', label: 'Forgot' },
               ]}
             />
@@ -255,21 +286,26 @@ export function AuthView({ onBack, onAuthenticated }: AuthViewProps) {
                       </label>
                       <select
                         value={role}
-                        onChange={(e) => setRole(e.target.value as 'student' | 'faculty')}
+                        onChange={(e) => setRole(e.target.value as 'student' | 'faculty' | 'admin')}
                         className="w-full rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-sm text-[#0F172A] focus:outline-none focus:border-[#2563EB] dark:bg-[#0B1120] dark:border-[#1E293B] dark:text-white"
                       >
                         <option value="student">Student</option>
                         <option value="faculty">Faculty / Teacher</option>
+                        <option value="admin">University Administrator</option>
                       </select>
                     </div>
                     <div>
                       <label className="block text-xs font-medium text-[#0F172A] dark:text-[#F8FAFC] mb-1">
-                        Department
+                        {role === 'admin' ? 'College / University Name' : 'University Join Code'}
                       </label>
                       <input
                         type="text"
-                        value={department}
-                        onChange={(e) => setDepartment(e.target.value)}
+                        required
+                        value={role === 'admin' ? institutionName : joinCode}
+                        onChange={(e) => role === 'admin'
+                          ? setInstitutionName(e.target.value)
+                          : setJoinCode(e.target.value.toUpperCase())}
+                        placeholder={role === 'admin' ? 'Your institution' : 'Ask your administrator'}
                         className="w-full rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-sm text-[#0F172A] focus:outline-none focus:border-[#2563EB] dark:bg-[#0B1120] dark:border-[#1E293B] dark:text-white"
                       />
                     </div>
@@ -355,6 +391,7 @@ export function AuthView({ onBack, onAuthenticated }: AuthViewProps) {
             >
               {mode === 'login' && <Mail className="h-4 w-4" />}
               {mode === 'register' && <UserPlus className="h-4 w-4" />}
+              {mode === 'developer' && <Code2 className="h-4 w-4" />}
               {mode === 'forgot' && <KeyRound className="h-4 w-4" />}
               {loading
                 ? 'Processing...'
@@ -362,14 +399,16 @@ export function AuthView({ onBack, onAuthenticated }: AuthViewProps) {
                   ? 'Sign In'
                   : mode === 'register'
                     ? 'Create Account'
-                    : previewResetCode
-                      ? 'Confirm Password Reset'
-                      : 'Send Verification Code'}
+                    : mode === 'developer'
+                      ? 'Developer Sign In'
+                      : previewResetCode
+                        ? 'Confirm Password Reset'
+                        : 'Send Verification Code'}
             </motion.button>
           </form>
 
           {/* Sandbox Role Accounts */}
-          <div className="mt-6 pt-5 border-t border-[#E2E8F0] dark:border-[#1E293B]">
+          {mode !== 'developer' && demoLoginEnabled && <div className="mt-6 pt-5 border-t border-[#E2E8F0] dark:border-[#1E293B]">
             <p className="text-xs font-medium text-[#475569] dark:text-[#94A3B8] mb-2.5">
               Quick Sandbox Demo Sign-In
             </p>
@@ -383,13 +422,14 @@ export function AuthView({ onBack, onAuthenticated }: AuthViewProps) {
                   whileTap={{ scale: 0.97 }}
                   transition={{ duration: 0.14, ease: EASE_SETTLE }}
                   onClick={() => handleDemoAccess(demoRole)}
-                  className="px-2.5 py-2 text-xs font-medium rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] hover:border-[#2563EB] hover:bg-white text-[#0F172A] transition-colors capitalize dark:bg-[#0B1120] dark:border-[#1E293B] dark:text-[#F8FAFC]"
+                  className="px-2.5 py-2 text-xs font-medium rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] hover:border-[#2563EB] hover:bg-white text-[#0F172A] transition-colors capitalize dark:bg-[#0B1120] dark:border-[#1E293B] dark:text-[#F8FAFC] dark:hover:bg-slate-800 dark:hover:text-white"
                 >
                   {demoRole}
                 </motion.button>
               ))}
             </div>
           </div>
+          }
         </motion.div>
       </div>
     </div>

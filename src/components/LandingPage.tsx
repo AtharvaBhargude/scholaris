@@ -25,6 +25,7 @@ import {
 interface LandingPageProps {
   onGetStarted: () => void;
   onDemoLogin: (role: 'student' | 'faculty' | 'admin') => void;
+  demoLoginEnabled: boolean;
   isDark: boolean;
   onToggleTheme: () => void;
 }
@@ -107,7 +108,7 @@ const FAQS = [
   },
 ];
 
-export function LandingPage({ onGetStarted, onDemoLogin, isDark, onToggleTheme }: LandingPageProps) {
+export function LandingPage({ onGetStarted, onDemoLogin, demoLoginEnabled, isDark, onToggleTheme }: LandingPageProps) {
   const [overview, setOverview] = useState<PublicOverview | null>(null);
   const [openFaq, setOpenFaq] = useState<number | null>(0);
   const [hoveredModule, setHoveredModule] = useState<string | null>(null);
@@ -128,8 +129,9 @@ export function LandingPage({ onGetStarted, onDemoLogin, isDark, onToggleTheme }
         <div className="mx-auto flex max-w-7xl items-center justify-between gap-8 px-6 py-4">
           <a
             href="#top"
-            className="font-display text-xl font-bold tracking-tight text-[#0F172A] whitespace-nowrap shrink-0 dark:text-[#F8FAFC]"
+            className="flex items-center gap-2 font-display text-xl font-bold tracking-tight text-[#0F172A] whitespace-nowrap shrink-0 dark:text-[#F8FAFC]"
           >
+            <img src="/scholaris-logo.png" alt="" className="h-8 w-8 rounded-md object-contain" />
             Scholaris
           </a>
 
@@ -233,7 +235,7 @@ export function LandingPage({ onGetStarted, onDemoLogin, isDark, onToggleTheme }
               </motion.div>
 
               {/* Instant Sandbox Role Entry */}
-              <motion.div variants={itemFadeUp} className="mt-8 pt-6 border-t border-[#E2E8F0] dark:border-[#1E293B]">
+              {demoLoginEnabled && <motion.div variants={itemFadeUp} className="mt-8 pt-6 border-t border-[#E2E8F0] dark:border-[#1E293B]">
                 <p className="text-xs font-medium text-[#475569] dark:text-[#94A3B8] mb-3">
                   Interactive Sandbox Access · Explore with live PostgreSQL data
                 </p>
@@ -256,7 +258,7 @@ export function LandingPage({ onGetStarted, onDemoLogin, isDark, onToggleTheme }
                     </motion.button>
                   ))}
                 </div>
-              </motion.div>
+              </motion.div>}
             </motion.div>
 
             {/* Right Visual Carrier: Architectural Campus Image + Live Animated Preview Overlay */}

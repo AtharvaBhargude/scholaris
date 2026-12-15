@@ -24,6 +24,8 @@ type JsonSchema = {
 type GenerateParams = {
   model: string;
   contents: string;
+  maxCompletionTokens?: number;
+  signal?: AbortSignal;
   config?: {
     systemInstruction?: string;
     responseMimeType?: string;
@@ -114,8 +116,9 @@ async function generateWithRetry(
           model: GROQ_MODEL,
           messages,
           ...(schema ? { response_format: { type: 'json_object' } } : {}),
-          max_completion_tokens: 8192,
+          max_completion_tokens: params.maxCompletionTokens ?? 8192,
         }),
+        signal: params.signal,
       });
       const body = (await response.json()) as {
         error?: { message?: string };
@@ -145,6 +148,7 @@ async function generateWithRetry(
       return { text: JSON.stringify(parsed.result) };
     } catch (err) {
       lastError = err;
+      if (params.signal?.aborted) throw err;
       if (!isTransientAiError(err) || attempt === delays.length) {
         throw err;
       }
@@ -157,6 +161,7 @@ async function generateWithRetry(
 function handleAiError(err: unknown, context: string): never {
   console.error(`Groq AI Error (${context}):`, err);
   const message = err instanceof Error ? err.message : String(err);
+  const status = (err as { status?: number })?.status;
   if (
     message.includes('401') ||
     message.includes('403') ||
@@ -171,7 +176,20 @@ function handleAiError(err: unknown, context: string): never {
   if (message.includes('503') || message.includes('UNAVAILABLE') || message.includes('server_error')) {
     throw new Error(`AI service is temporarily busy during ${context}. Please retry in a few seconds.`);
   }
-  throw new Error(`AI request failed during ${context}. Please retry shortly.`);
+  if (typeof status === 'number' && status >= 400 && status < 500) {
+    throw new Error(`Groq rejected the ${context} request (HTTP ${status}): ${message.slice(0, 240)}`);
+  }
+
+  const cause = err instanceof Error ? (err as Error & { cause?: unknown }).cause : undefined;
+  const causeMessage = cause instanceof Error ? cause.message : '';
+  if (/fetch failed|ECONNRESET|ETIMEDOUT|ENOTFOUND/i.test(message)) {
+    if (/certificate|TLS|SSL/i.test(causeMessage)) {
+      throw new Error(`Could not connect to Groq during ${context} because TLS certificate validation failed.`);
+    }
+    throw new Error(`Could not reach the Groq API during ${context}. Check the server's outbound network connection.`);
+  }
+
+  throw new Error(`AI request failed during ${context}: ${message.slice(0, 240)}`);
 }
 
 export interface VerifiedInstitutionRecord {
@@ -188,6 +206,69 @@ export interface VerifiedInstitutionRecord {
   deadlines: Array<{ cycle: string; date: string; degree: string }>;
   scholarships: Array<{ name: string; amount: string; eligibility: string }>;
   verifiedSourceNote: string;
+}
+
+function getAdmissionCatalogSubset(
+  profile: {
+    programCategory?: string;
+    preferredCourse: string;
+    preferredLocation: string;
+    examScores: string;
+  },
+  institutions: VerifiedInstitutionRecord[],
+) {
+  const programPatterns: Record<string, RegExp> = {
+    ug_engineering: /\b(b\.?\s?tech|b\.?\s?e\.?|engineering|computer|technology|artificial intelligence|data science)\b/i,
+    ug_medical: /\b(mbbs|bds|medicine|medical|dentistry)\b/i,
+    ug_general: /\b(b\.?\s?sc|b\.?\s?a\.?|b\.?\s?com|bba|undergraduate|bachelor)\b/i,
+    ug_law: /\b(llb|law|legal)\b/i,
+    pg_engineering: /\b(m\.?\s?tech|m\.?\s?s\.?|m\.?\s?eng|master|engineering|computer|artificial intelligence|data science|robotics|informatics)\b/i,
+    pg_science: /\b(m\.?\s?sc|mca|m\.?\s?a\.?|master|science|computer|data)\b/i,
+    pg_management: /\b(mba|management|business|pgp|pgdm)\b/i,
+    pg_medical: /\b(md|m\.?\s?s\.?|medical|medicine|surgery)\b/i,
+    global_ms: /\b(m\.?\s?s\.?|m\.?\s?comp|master|m\.?\s?sc|graduate)\b/i,
+  };
+  const trackPattern = programPatterns[profile.programCategory || ''];
+  const preferredTerms = profile.preferredCourse
+    .toLowerCase()
+    .match(/[a-z]{3,}/g)
+    ?.filter((term) => !['and', 'for', 'the', 'with', 'research', 'degree'].includes(term)) ?? [];
+  const examTerms = profile.examScores.match(/\b(?:GATE|JEE|NEET|CAT|XAT|CUET|CLAT|GRE|GMAT|IELTS|TOEFL|JAM|NIMCET|PGEE|BITSAT|MHT-CET|KCET|WBJEE|VITEEE|INI-CET)\b/gi) ?? [];
+  const location = profile.preferredLocation.toLowerCase();
+
+  const ranked = institutions.map((institution) => {
+    const programsText = institution.programs.join(' ');
+    const requiredExamsText = institution.requiredExams.join(' ');
+    const trackMatch = Boolean(trackPattern?.test(programsText));
+    const courseMatches = preferredTerms.filter((term) => programsText.toLowerCase().includes(term)).length;
+    const examMatches = examTerms.filter((exam) => requiredExamsText.toLowerCase().includes(exam.toLowerCase())).length;
+    const locationMatch =
+      location.includes(institution.country.toLowerCase()) ||
+      location.includes(institution.location.toLowerCase());
+    const score = (trackMatch ? 10 : 0) + Math.min(courseMatches, 5) + examMatches * 4 + (locationMatch ? 2 : 0);
+
+    return { institution, trackMatch, score };
+  });
+  const trackMatches = ranked.filter((candidate) => candidate.trackMatch);
+  const candidates = (trackMatches.length > 0 ? trackMatches : ranked)
+    .sort((a, b) => b.score - a.score || a.institution.id - b.institution.id)
+    .slice(0, 12);
+
+  return candidates.map(({ institution }) => ({
+    name: institution.name,
+    location: institution.location,
+    country: institution.country,
+    institutionType: institution.institutionType,
+    tuitionAnnualUsd: institution.tuitionAnnualUsd,
+    minCgpa: institution.minCgpa,
+    requiredExams: institution.requiredExams.slice(0, 5),
+    programs: institution.programs
+      .filter((program) => !trackPattern || trackPattern.test(program))
+      .slice(0, 4),
+    deadlines: institution.deadlines.slice(0, 2),
+    scholarships: institution.scholarships.slice(0, 2),
+    verifiedSourceNote: institution.verifiedSourceNote.slice(0, 320),
+  }));
 }
 
 export async function runAdmissionChatAI(
@@ -271,9 +352,11 @@ export async function runAdmissionRecommendationsAI(
   verifiedInstitutions: VerifiedInstitutionRecord[],
 ) {
   try {
+    const catalogSubset = getAdmissionCatalogSubset(profile, verifiedInstitutions);
     const response = await generateWithRetry({
       model: GROQ_MODEL,
-      contents: `Student Profile:\n${JSON.stringify(profile, null, 2)}\n\nVerified Institutions Catalog:\n${JSON.stringify(verifiedInstitutions, null, 2)}\n\nEvaluate which TOP institutions from the Verified Institutions Catalog the student is GENUINELY ELIGIBLE for based on their selected course level (${profile.programCategory || 'general'}), academic marks (${profile.academicScoreLabel || profile.cgpa}), budget, and exact entrance exam scores (${profile.examScores}).
+      maxCompletionTokens: 2500,
+      contents: `Student Profile:\n${JSON.stringify(profile)}\n\nVerified Institutions Catalog:\n${JSON.stringify(catalogSubset)}\n\nEvaluate which TOP institutions from the Verified Institutions Catalog the student is GENUINELY ELIGIBLE for based on their selected course level (${profile.programCategory || 'general'}), academic marks (${profile.academicScoreLabel || profile.cgpa}), budget, and exact entrance exam scores (${profile.examScores}).
 
 CRITICAL RULES:
 1. ONLY return TOP institutions where the student is ELIGIBLE right now with their entered marks and exam scores (eligibilityStatus MUST be "Eligible").
@@ -891,6 +974,7 @@ export async function runInterviewEvaluationAI(params: {
   questionText: string;
   idealPoints: string[];
   answerText: string;
+  signal?: AbortSignal;
 }) {
   try {
     const response = await generateWithRetry({
@@ -906,6 +990,7 @@ Provide:
 2. spokenReview: 2 to 3 natural, plain-English spoken sentences (no markdown or bullets) telling the candidate directly how their answer was and 1-2 specific improvements to make next time.
 3. improvedAnswerExample: a concrete stronger rewrite using STAR or structured technical framing.
 4. followUpQuestion: one sharp follow-up interviewer question.`,
+      signal: params.signal,
       config: {
         systemInstruction:
           'You are a rigorous yet supportive senior hiring manager conducting a mock interview evaluation.',
@@ -960,6 +1045,7 @@ Provide:
       followUpQuestion: string;
     }>(response.text, '{}');
   } catch (err) {
+    if (params.signal?.aborted) throw err;
     handleAiError(err, 'interview answer evaluation');
   }
 }
@@ -1003,6 +1089,70 @@ export async function runVoiceAssistantAI(params: {
   academicSnapshot?: Record<string, unknown>;
 }) {
   try {
+    const admissionIntent =
+      params.activeTab === 'admission' ||
+      /\b(admission|college|university|universities|percentile|cutoff|scholarship|tuition|fees?|eligib(?:le|ility)|entrance|exam|jee|neet|gate|cat|cuet|clat|iit|nit|iiit)\b/i.test(
+        params.message,
+      );
+    const queryTerms = (params.message.toLowerCase().match(/[a-z0-9]{3,}/g) || []).filter(
+      (term) =>
+        ![
+          'admission',
+          'admissions',
+          'college',
+          'colleges',
+          'university',
+          'universities',
+          'percentile',
+          'cutoff',
+          'scholarship',
+          'tuition',
+          'fee',
+          'fees',
+          'eligible',
+          'eligibility',
+          'entrance',
+          'exam',
+          'exams',
+          'which',
+          'what',
+          'where',
+          'should',
+          'best',
+          'with',
+          'from',
+          'have',
+        ].includes(term),
+    );
+    const matchedInstitutions = params.verifiedInstitutions.filter((institution) => {
+      const searchableFields = [
+        institution.name,
+        institution.location,
+        institution.country,
+        ...institution.programs,
+        ...institution.requiredExams,
+      ]
+        .join(' ')
+        .toLowerCase();
+      return queryTerms.some((term) => searchableFields.includes(term));
+    });
+    const institutionContext = admissionIntent
+      ? (matchedInstitutions.length > 0 ? matchedInstitutions : params.verifiedInstitutions)
+          .slice(0, 12)
+          .map((institution) => ({
+            name: institution.name,
+            location: institution.location,
+            country: institution.country,
+            tuitionAnnualUsd: institution.tuitionAnnualUsd,
+            minCgpa: institution.minCgpa,
+            requiredExams: institution.requiredExams.slice(0, 4),
+            programs: institution.programs.slice(0, 4),
+            deadlines: institution.deadlines.slice(0, 2),
+            scholarships: institution.scholarships.slice(0, 1),
+            verifiedSourceNote: institution.verifiedSourceNote.slice(0, 240),
+          }))
+      : [];
+
     const tabCatalog = [
       { id: 'dashboard', label: 'Dashboard', purpose: 'Platform overview, personal metrics, shortcuts to every module' },
       { id: 'admission', label: 'AI Admission Assistant', purpose: 'College admissions chat, 49 Indian & global university directory, exam matcher (JEE/CET/NEET/GATE/CUET/CAT/CLAT), top 10 eligible colleges, Excel export' },
@@ -1034,8 +1184,8 @@ ${JSON.stringify(params.academicSnapshot ?? {})}
 AVAILABLE PLATFORM TABS FOR NAVIGATION:
 ${JSON.stringify(tabCatalog)}
 
-VERIFIED INSTITUTIONS CATALOG (49 Indian & Global Universities):
-${JSON.stringify(params.verifiedInstitutions)}
+SELECTED VERIFIED INSTITUTIONS (only supplied for admission-related questions; this may be a subset):
+${JSON.stringify(institutionContext)}
 
 RULES:
 1. TAB SUMMARIZATION & AWARENESS: You know what is inside EVERY tab in Scholaris. If the user says "summarize", "summarize this tab", "what is on my screen", or asks about their data in ANY module (e.g., their resume ATS score, matched eligible colleges, ML performance prediction, attendance, career fit, learning path progress, or mock interview scores), summarize the actual numbers, names, and insights from the live visible tab content and saved platform snapshot clearly.
@@ -1056,6 +1206,7 @@ RULES:
     const response = await generateWithRetry({
       model: GROQ_MODEL,
       contents: prompt,
+      maxCompletionTokens: 768,
       config: {
         systemInstruction,
         thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -1108,7 +1259,7 @@ RULES:
   }
 }
 
-export async function transcribeVoiceAudioAI(base64Audio: string, mimeType: string) {
+export async function transcribeVoiceAudioAI(base64Audio: string, mimeType: string, signal?: AbortSignal) {
   try {
     const audioMimeType = mimeType || 'audio/webm';
     const extension = audioMimeType.split('/')[1]?.split(';')[0] || 'webm';
@@ -1124,6 +1275,7 @@ export async function transcribeVoiceAudioAI(base64Audio: string, mimeType: stri
       method: 'POST',
       headers: { Authorization: `Bearer ${getGroqApiKey()}` },
       body: formData,
+      signal,
     });
     const result = (await response.json()) as { text?: string; error?: { message?: string } };
     if (!response.ok) {
@@ -1135,11 +1287,15 @@ export async function transcribeVoiceAudioAI(base64Audio: string, mimeType: stri
     }
     return (result.text || '').trim();
   } catch (err) {
+    if (signal?.aborted) throw err;
     handleAiError(err, 'voice audio transcription');
   }
 }
 
-export async function synthesizeVoiceSpeechAI(text: string): Promise<{ audioBase64: string; mimeType: string } | null> {
+export async function synthesizeVoiceSpeechAI(
+  text: string,
+  signal?: AbortSignal,
+): Promise<{ audioBase64: string; mimeType: string } | null> {
   try {
     const cleanText = text.replace(/[*_`#]/g, '').trim().slice(0, 900);
     if (!cleanText) return null;
@@ -1156,6 +1312,7 @@ export async function synthesizeVoiceSpeechAI(text: string): Promise<{ audioBase
         voice: 'hannah',
         response_format: 'wav',
       }),
+      signal,
     });
     if (!response.ok) return null;
     const audioBase64 = Buffer.from(await response.arrayBuffer()).toString('base64');

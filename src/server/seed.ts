@@ -1,4 +1,4 @@
-import { count, eq } from 'drizzle-orm';
+import { count, eq, inArray } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
   users,
@@ -12,6 +12,7 @@ import {
   academicRecords,
   assignments,
   notifications,
+  universities,
 } from '../db/schema.ts';
 
 let seedPromise: Promise<void> | null = null;
@@ -1208,6 +1209,39 @@ async function runSeed() {
     }
   }
 
+  // Keep the existing sample accounts in a dedicated demo tenant after schema upgrades.
+  const [existingDemoUniversity] = await db.select().from(universities).where(eq(universities.isDemo, true)).limit(1);
+  const [demoUniversity] = existingDemoUniversity
+    ? [existingDemoUniversity]
+    : await db
+        .insert(universities)
+        .values({ name: 'Scholaris Demo University', joinCode: 'DEMO-SCHOLARIS', isDemo: true })
+        .returning();
+
+  const demoEmails = [
+    'admin@scholaris.edu',
+    'dr.elena.vance@scholaris.edu',
+    'alex.rivera@scholaris.edu',
+    'priya.nair@scholaris.edu',
+    'daniel.cho@scholaris.edu',
+  ];
+  await db
+    .update(users)
+    .set({ universityId: demoUniversity.id, isDemo: true })
+    .where(inArray(users.email, demoEmails));
+
+  const [demoFaculty] = await db
+    .select({ id: users.id })
+    .from(users)
+    .where(eq(users.email, 'dr.elena.vance@scholaris.edu'))
+    .limit(1);
+  if (demoFaculty) {
+    await db
+      .update(courses)
+      .set({ universityId: demoUniversity.id })
+      .where(inArray(courses.facultyUserId, [demoFaculty.id]));
+  }
+
   // 2. Seed Sandbox Users (1 Admin, 1 Faculty, 3 Students)
   const [{ value: userCount }] = await db.select({ value: count() }).from(users);
   if (userCount > 0) return;
@@ -1221,6 +1255,8 @@ async function runSeed() {
         fullName: 'Marcus Sterling',
         role: 'admin',
         department: 'Academic Affairs & Institutional Analytics',
+        universityId: demoUniversity.id,
+        isDemo: true,
         isActive: true,
       },
       {
@@ -1230,6 +1266,8 @@ async function runSeed() {
         role: 'faculty',
         avatarUrl: '/src/assets/images/avatar_faculty_sample_1797093373857.jpg',
         department: 'Computer Science & Engineering',
+        universityId: demoUniversity.id,
+        isDemo: true,
         isActive: true,
       },
       {
@@ -1239,6 +1277,8 @@ async function runSeed() {
         role: 'student',
         avatarUrl: '/src/assets/images/avatar_student_sample_1797093371932.jpg',
         department: 'Computer Science & Engineering',
+        universityId: demoUniversity.id,
+        isDemo: true,
         isActive: true,
       },
       {
@@ -1247,6 +1287,8 @@ async function runSeed() {
         fullName: 'Priya Nair',
         role: 'student',
         department: 'Computer Science & Engineering',
+        universityId: demoUniversity.id,
+        isDemo: true,
         isActive: true,
       },
       {
@@ -1255,6 +1297,8 @@ async function runSeed() {
         fullName: 'Daniel Cho',
         role: 'student',
         department: 'Data Science & AI',
+        universityId: demoUniversity.id,
+        isDemo: true,
         isActive: true,
       },
     ])
@@ -1330,10 +1374,10 @@ async function runSeed() {
   const insertedCourses = await db
     .insert(courses)
     .values([
-      { code: 'CS301', title: 'Machine Learning & Pattern Recognition', department: 'Computer Science & Engineering', credits: 4, semester: 'Fall 2026', facultyUserId: facultyUser.id },
-      { code: 'CS304', title: 'Database Management Systems', department: 'Computer Science & Engineering', credits: 4, semester: 'Fall 2026', facultyUserId: facultyUser.id },
-      { code: 'CS308', title: 'Algorithms & Complexity Analysis', department: 'Computer Science & Engineering', credits: 4, semester: 'Fall 2026', facultyUserId: facultyUser.id },
-      { code: 'MA302', title: 'Linear Algebra & Statistical Inference', department: 'Mathematics & Data Science', credits: 3, semester: 'Fall 2026', facultyUserId: facultyUser.id },
+      { universityId: demoUniversity.id, code: 'CS301', title: 'Machine Learning & Pattern Recognition', department: 'Computer Science & Engineering', credits: 4, semester: 'Fall 2026', facultyUserId: facultyUser.id },
+      { universityId: demoUniversity.id, code: 'CS304', title: 'Database Management Systems', department: 'Computer Science & Engineering', credits: 4, semester: 'Fall 2026', facultyUserId: facultyUser.id },
+      { universityId: demoUniversity.id, code: 'CS308', title: 'Algorithms & Complexity Analysis', department: 'Computer Science & Engineering', credits: 4, semester: 'Fall 2026', facultyUserId: facultyUser.id },
+      { universityId: demoUniversity.id, code: 'MA302', title: 'Linear Algebra & Statistical Inference', department: 'Mathematics & Data Science', credits: 3, semester: 'Fall 2026', facultyUserId: facultyUser.id },
     ])
     .returning();
 

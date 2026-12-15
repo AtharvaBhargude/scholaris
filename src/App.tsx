@@ -7,6 +7,7 @@ import {
   ClipboardCheck,
   Compass,
   FileText,
+  Flag,
   GraduationCap,
   LayoutDashboard,
   LineChart,
@@ -43,6 +44,9 @@ import { InterviewPrepModule } from './components/InterviewPrepModule.tsx';
 import { ProfileSettingsModule } from './components/ProfileSettingsModule.tsx';
 import { VoiceAssistantBot } from './components/VoiceAssistantBot.tsx';
 import { GuidedWalkthroughModal } from './components/GuidedWalkthroughModal.tsx';
+import { DeveloperConsoleModule } from './components/DeveloperConsoleModule.tsx';
+import { UniversityJoinView } from './components/UniversityJoinView.tsx';
+import { ReportIssueModal } from './components/ReportIssueModal.tsx';
 import { EASE_SETTLE } from './components/ui/MotionPrimitives.tsx';
 
 const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: typeof LayoutDashboard }> = [
@@ -57,6 +61,11 @@ const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: typeof LayoutDashb
   { id: 'learning', label: 'Learning Paths', icon: BookOpen },
   { id: 'interview', label: 'Interview Preparation', icon: MessageSquare },
   { id: 'settings', label: 'Settings', icon: Settings },
+];
+
+const DEVELOPER_NAV_ITEMS: Array<{ id: NavSection; label: string; icon: typeof LayoutDashboard }> = [
+  { id: 'developer-dashboard', label: 'Platform Metrics', icon: LayoutDashboard },
+  { id: 'developer-reports', label: 'User Reports', icon: ClipboardCheck },
 ];
 
 export default function App() {
@@ -75,8 +84,31 @@ export default function App() {
   const [user, setUser] = useState<PlatformUser | null>(null);
   const [profile, setProfile] = useState<StudentProfile | FacultyProfile | null>(null);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [reportDialogOpen, setReportDialogOpen] = useState(false);
+  const [demoLoginEnabled, setDemoLoginEnabled] = useState(false);
   const [checkingSession, setCheckingSession] = useState(true);
   const [tourMode, setTourMode] = useState<'closed' | 'prompt' | 'tour'>('closed');
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/public/settings')
+      .then(async (response) => {
+        const contentType = response.headers.get('content-type') || '';
+        if (!contentType.includes('application/json')) {
+          throw new Error('Public settings endpoint returned a non-JSON response.');
+        }
+        const data = await response.json() as { demoLoginEnabled?: boolean; error?: string };
+        if (!response.ok) throw new Error(data.error || 'Could not load public settings.');
+        if (active) setDemoLoginEnabled(data.demoLoginEnabled === true);
+      })
+      .catch((error: unknown) => {
+        console.error('Failed to load public settings:', error);
+        if (active) setDemoLoginEnabled(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', isDark);
@@ -118,6 +150,13 @@ export default function App() {
       setUser(data.user);
       setProfile(data.profile);
       setNotifications(data.notifications || []);
+      setActiveNav(
+        data.user.role === 'developer'
+          ? 'developer-dashboard'
+          : data.user.universityId === null
+            ? 'admission'
+            : 'dashboard',
+      );
       setView('app');
     } catch (error) {
       setUser(null);
@@ -142,6 +181,7 @@ export default function App() {
   }, []);
 
   async function handleDemoLogin(role: 'student' | 'faculty' | 'admin') {
+    if (!demoLoginEnabled) return;
     try {
       const res = await fetch('/api/auth/demo-login', {
         method: 'POST',
@@ -152,7 +192,6 @@ export default function App() {
       if (!res.ok) return;
       setMemoryToken(data.token);
       await fetchSessionProfile();
-      setActiveNav('dashboard');
     } catch {
       setView('auth');
     }
@@ -161,6 +200,7 @@ export default function App() {
   async function handleLogout() {
     window.dispatchEvent(new CustomEvent('scholaris:stop-voice', { detail: { source: 'logout' } }));
     setTourMode('closed');
+    setReportDialogOpen(false);
     await logOut();
     setUser(null);
     setProfile(null);
@@ -170,7 +210,7 @@ export default function App() {
   }
 
   useEffect(() => {
-    if (view !== 'app' || !user) return;
+    if (view !== 'app' || !user || user.role === 'developer') return;
     let alreadyHandled = false;
     try {
       alreadyHandled = window.localStorage.getItem(`scholaris-tour-done-${user.id}`) === '1';
@@ -197,7 +237,8 @@ export default function App() {
   }
 
   const unreadCount = notifications.filter((n) => !n.isRead).length;
-  const activeNavLabel = NAV_ITEMS.find((n) => n.id === activeNav)?.label ?? 'Dashboard';
+  const navItems = user?.role === 'developer' ? DEVELOPER_NAV_ITEMS : NAV_ITEMS;
+  const activeNavLabel = navItems.find((n) => n.id === activeNav)?.label ?? 'Dashboard';
 
   return (
     <MotionConfig reducedMotion="user">
@@ -209,7 +250,8 @@ export default function App() {
             transition={{ duration: 0.25, ease: EASE_SETTLE }}
             className="flex flex-col items-center gap-3 text-center"
           >
-            <span className="font-display text-lg font-bold tracking-tight text-[#0F172A] dark:text-[#F8FAFC]">
+            <span className="flex items-center gap-2 font-display text-lg font-bold tracking-tight text-[#0F172A] dark:text-[#F8FAFC]">
+              <img src="/scholaris-logo.png" alt="" className="h-7 w-7 rounded object-contain" />
               Scholaris
             </span>
             <div className="h-1 w-32 overflow-hidden rounded-full bg-[#E2E8F0] dark:bg-[#1E293B]">
@@ -235,6 +277,7 @@ export default function App() {
               <LandingPage
                 onGetStarted={() => setView('auth')}
                 onDemoLogin={handleDemoLogin}
+                demoLoginEnabled={demoLoginEnabled}
                 isDark={isDark}
                 onToggleTheme={handleToggleTheme}
               />
@@ -249,9 +292,9 @@ export default function App() {
             >
               <AuthView
                 onBack={() => setView('landing')}
+                demoLoginEnabled={demoLoginEnabled}
                 onAuthenticated={async () => {
                   await fetchSessionProfile();
-                  setActiveNav('dashboard');
                 }}
               />
             </motion.div>
@@ -267,12 +310,15 @@ export default function App() {
               {/* Desktop Sidebar */}
               <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 border-r border-[#E2E8F0] bg-white dark:bg-[#111827] dark:border-[#1E293B]">
                 <div className="px-6 py-5 border-b border-[#E2E8F0] dark:border-[#1E293B] flex items-center justify-between">
-                  <span className="font-display text-lg font-bold tracking-tight">Scholaris</span>
+                  <span className="flex items-center gap-2 font-display text-lg font-bold tracking-tight">
+                    <img src="/scholaris-logo.png" alt="" className="h-7 w-7 rounded-md object-contain" />
+                    Scholaris
+                  </span>
                   <span className="font-mono text-[11px] font-medium text-[#2563EB] uppercase">{user.role}</span>
                 </div>
 
                 <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
-                  {NAV_ITEMS.map((item) => {
+                  {navItems.map((item) => {
                     const Icon = item.icon;
                     const active = activeNav === item.id;
                     return (
@@ -308,14 +354,14 @@ export default function App() {
                     <p className="font-semibold truncate">{user.fullName}</p>
                     <p className="text-[#475569] dark:text-[#94A3B8] truncate">{user.email}</p>
                   </div>
-                  <button
+                  {user.role !== 'developer' && <button
                     type="button"
                     onClick={() => setTourMode('tour')}
                     className="w-full flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold rounded-lg border border-[#2563EB]/30 bg-[#EFF6FF] text-[#1D4ED8] hover:bg-[#DBEAFE] transition-colors dark:border-[#2563EB]/40 dark:bg-[#1E3A8A]/25 dark:text-[#93C5FD]"
                   >
                     <Compass className="h-3.5 w-3.5" />
                     AI Go-Through
-                  </button>
+                  </button>}
                   <motion.button
                     type="button"
                     whileTap={{ scale: 0.98 }}
@@ -348,13 +394,16 @@ export default function App() {
                       className="relative w-64 max-w-[80vw] bg-white dark:bg-[#111827] flex flex-col h-full border-r border-[#E2E8F0] dark:border-[#1E293B]"
                     >
                       <div className="px-5 py-4 border-b border-[#E2E8F0] dark:border-[#1E293B] flex items-center justify-between">
-                        <span className="font-display text-lg font-bold">Scholaris</span>
+                        <span className="flex items-center gap-2 font-display text-lg font-bold">
+                          <img src="/scholaris-logo.png" alt="" className="h-6 w-6 rounded object-contain" />
+                          Scholaris
+                        </span>
                         <button type="button" onClick={() => setMobileMenuOpen(false)} aria-label="Close navigation">
                           <X className="h-5 w-5" />
                         </button>
                       </div>
                       <nav className="flex-1 p-3 space-y-1 overflow-y-auto">
-                        {NAV_ITEMS.map((item) => {
+                        {navItems.map((item) => {
                           const Icon = item.icon;
                           const active = activeNav === item.id;
                           return (
@@ -378,7 +427,7 @@ export default function App() {
                         })}
                       </nav>
                       <div className="p-4 border-t border-[#E2E8F0] dark:border-[#1E293B] space-y-2">
-                        <button
+                        {user.role !== 'developer' && <button
                           type="button"
                           onClick={() => {
                             setMobileMenuOpen(false);
@@ -388,7 +437,7 @@ export default function App() {
                         >
                           <Compass className="h-3.5 w-3.5" />
                           AI Go-Through
-                        </button>
+                        </button>}
                         <button
                           type="button"
                           onClick={handleLogout}
@@ -435,13 +484,26 @@ export default function App() {
                     </div>
 
                     <div className="flex items-center gap-2.5 shrink-0">
+                      {user.role !== 'developer' && (
+                        <motion.button
+                          type="button"
+                          whileTap={{ scale: 0.97 }}
+                          onClick={() => setReportDialogOpen(true)}
+                          aria-label="Report an issue to the developer"
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-[#E2E8F0] text-[#475569] hover:text-[#0F172A] hover:border-[#2563EB]/50 transition-colors dark:border-[#1E293B] dark:text-[#94A3B8] dark:hover:text-white whitespace-nowrap shrink-0"
+                        >
+                          <Flag className="h-3.5 w-3.5" />
+                          <span className="hidden sm:inline">Report issue</span>
+                          <span className="sm:hidden">Report</span>
+                        </motion.button>
+                      )}
                       <motion.button
                         type="button"
                         whileTap={{ scale: 0.97 }}
-                        onClick={() => setActiveNav('settings')}
+                        onClick={() => setActiveNav(user.role === 'developer' ? 'developer-reports' : 'settings')}
                         className="px-3 py-1.5 text-xs font-medium rounded-lg border border-[#E2E8F0] text-[#475569] hover:text-[#0F172A] hover:border-[#2563EB]/50 transition-colors dark:border-[#1E293B] dark:text-[#94A3B8] dark:hover:text-white whitespace-nowrap shrink-0 tabular-nums"
                       >
-                        Alerts ({unreadCount})
+                        {user.role === 'developer' ? 'User Reports' : `Alerts (${unreadCount})`}
                       </motion.button>
                       <motion.button
                         type="button"
@@ -476,26 +538,44 @@ export default function App() {
                       exit={{ opacity: 0, y: -6 }}
                       transition={{ duration: 0.22, ease: EASE_SETTLE }}
                     >
-                      {activeNav === 'dashboard' && <DashboardHome user={user} onNavigate={setActiveNav} />}
-                      {activeNav === 'admission' && <AdmissionAssistantModule />}
-                      {activeNav === 'students' && <StudentManagementModule user={user} />}
-                      {activeNav === 'quizzes' && <QuizzesModule user={user} />}
-                      {activeNav === 'practice' && <PracticeTestModule />}
-                      {activeNav === 'performance' && <PerformancePredictionModule user={user} />}
-                      {activeNav === 'resume' && <ResumeAnalyzerModule />}
-                      {activeNav === 'career' && <CareerRecommendationsModule user={user} />}
-                      {activeNav === 'learning' && <LearningPathModule user={user} />}
-                      {activeNav === 'interview' && <InterviewPrepModule />}
-                      {activeNav === 'settings' && (
-                        <ProfileSettingsModule
-                          user={user}
-                          profile={profile}
-                          notifications={notifications}
-                          isDark={isDark}
-                          onToggleTheme={handleToggleTheme}
-                          onRefresh={fetchSessionProfile}
+                      {user.role === 'developer' && (
+                        <DeveloperConsoleModule
+                          page={activeNav === 'developer-reports' ? 'reports' : 'dashboard'}
+                          onNavigate={(page) => setActiveNav(page === 'reports' ? 'developer-reports' : 'developer-dashboard')}
+                          onDemoLoginSettingChange={setDemoLoginEnabled}
                         />
                       )}
+                      {user.role !== 'developer' && user.universityId === null && ['dashboard', 'students', 'quizzes', 'performance'].includes(activeNav) ? (
+                        <UniversityJoinView
+                          user={user}
+                          onJoined={fetchSessionProfile}
+                          onLogout={handleLogout}
+                          onSkip={() => setActiveNav('admission')}
+                        />
+                      ) : user.role !== 'developer' ? (
+                        <>
+                          {activeNav === 'dashboard' && <DashboardHome user={user} onNavigate={setActiveNav} />}
+                          {activeNav === 'admission' && <AdmissionAssistantModule />}
+                          {activeNav === 'students' && <StudentManagementModule user={user} />}
+                          {activeNav === 'quizzes' && <QuizzesModule user={user} />}
+                          {activeNav === 'practice' && <PracticeTestModule />}
+                          {activeNav === 'performance' && <PerformancePredictionModule user={user} />}
+                          {activeNav === 'resume' && <ResumeAnalyzerModule />}
+                          {activeNav === 'career' && <CareerRecommendationsModule user={user} />}
+                          {activeNav === 'learning' && <LearningPathModule user={user} />}
+                          {activeNav === 'interview' && <InterviewPrepModule />}
+                          {activeNav === 'settings' && (
+                            <ProfileSettingsModule
+                              user={user}
+                              profile={profile}
+                              notifications={notifications}
+                              isDark={isDark}
+                              onToggleTheme={handleToggleTheme}
+                              onRefresh={fetchSessionProfile}
+                            />
+                          )}
+                        </>
+                      ) : null}
                     </motion.div>
                   </AnimatePresence>
                 </main>
@@ -504,16 +584,24 @@ export default function App() {
               <VoiceAssistantBot
                 activeNav={activeNav}
                 user={user}
-                onSwitchTab={(tab) => setActiveNav(tab)}
+                onSwitchTab={(tab) => setActiveNav(user.role === 'developer'
+                  ? tab === 'settings' ? 'developer-reports' : 'developer-dashboard'
+                  : tab)}
               />
 
-              <GuidedWalkthroughModal
-                mode={tourMode}
-                user={user}
-                onStartTour={() => setTourMode('tour')}
-                onSkipOrFinish={handleSkipOrFinishTour}
-                onSwitchTab={(tab) => setActiveNav(tab)}
-              />
+              {user.role !== 'developer' && reportDialogOpen && (
+                <ReportIssueModal onClose={() => setReportDialogOpen(false)} />
+              )}
+
+              {user.role !== 'developer' && (
+                <GuidedWalkthroughModal
+                  mode={tourMode}
+                  user={user}
+                  onStartTour={() => setTourMode('tour')}
+                  onSkipOrFinish={handleSkipOrFinishTour}
+                  onSwitchTab={(tab) => setActiveNav(tab)}
+                />
+              )}
             </motion.div>
           )}
         </AnimatePresence>

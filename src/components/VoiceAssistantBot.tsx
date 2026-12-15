@@ -66,6 +66,8 @@ const TAB_LABELS: Record<NavSection, string> = {
   learning: 'Learning Paths',
   interview: 'Interview Preparation',
   settings: 'Settings',
+  'developer-dashboard': 'Platform Metrics',
+  'developer-reports': 'User Reports',
 };
 
 const QUICK_VOICE_PROMPTS = [

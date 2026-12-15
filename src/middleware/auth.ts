@@ -5,6 +5,7 @@ import { eq } from 'drizzle-orm';
 import { adminAuth } from '../lib/firebase-admin.ts';
 import { db } from '../db/index.ts';
 import { users, studentProfiles, facultyProfiles } from '../db/schema.ts';
+import { ensureSeeded } from '../server/seed.ts';
 
 const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
 
@@ -17,9 +18,11 @@ export interface DbUser {
   uid: string;
   email: string;
   fullName: string;
-  role: 'student' | 'faculty' | 'admin';
+  role: 'student' | 'faculty' | 'admin' | 'developer';
   avatarUrl: string | null;
   department: string | null;
+  universityId: number | null;
+  isDemo: boolean;
   isActive: boolean;
 }
 
@@ -62,9 +65,11 @@ export async function ensureUserInDb(
       uid: row.uid,
       email: row.email,
       fullName: row.fullName,
-      role: (row.role as 'student' | 'faculty' | 'admin') || 'student',
+      role: (row.role as DbUser['role']) || 'student',
       avatarUrl: row.avatarUrl,
       department: row.department,
+      universityId: row.universityId,
+      isDemo: row.isDemo,
       isActive: row.isActive,
     };
   }
@@ -72,6 +77,9 @@ export async function ensureUserInDb(
   // Also check if email already exists (e.g., seeded account matched by email)
   const existingByEmail = await db.select().from(users).where(eq(users.email, email)).limit(1);
   if (existingByEmail.length > 0) {
+    if (existingByEmail[0].isDemo) {
+      throw new Error('Demo accounts cannot be linked to an external sign-in identity.');
+    }
     const updated = await db
       .update(users)
       .set({
@@ -87,9 +95,11 @@ export async function ensureUserInDb(
       uid: row.uid,
       email: row.email,
       fullName: row.fullName,
-      role: (row.role as 'student' | 'faculty' | 'admin') || 'student',
+      role: (row.role as DbUser['role']) || 'student',
       avatarUrl: row.avatarUrl,
       department: row.department,
+      universityId: row.universityId,
+      isDemo: row.isDemo,
       isActive: row.isActive,
     };
   }
@@ -103,7 +113,7 @@ export async function ensureUserInDb(
       fullName: fullName || email.split('@')[0],
       role: roleToUse,
       avatarUrl: avatarUrl || null,
-      department: 'Computer Science & Engineering',
+      department: '',
       isActive: true,
     })
     .onConflictDoUpdate({
@@ -119,13 +129,18 @@ export async function ensureUserInDb(
       .values({
         userId: created.id,
         studentCode: `SCH-${202600 + created.id}`,
-        department: created.department || 'Computer Science & Engineering',
-        semester: 6,
-        cgpa: 8.5,
-        targetCareer: 'Machine Learning Engineer',
-        skills: ['Python', 'TypeScript', 'SQL', 'Data Structures'],
-        interests: ['Artificial Intelligence', 'Backend Systems'],
-        strengths: ['Analytical Problem Solving', 'Technical Documentation'],
+        department: '',
+        collegeName: '',
+        semester: 0,
+        cgpa: 0,
+        targetCareer: null,
+        targetDegree: null,
+        preferredLocation: null,
+        budgetUsd: null,
+        skills: [],
+        interests: [],
+        strengths: [],
+        workEnvironment: null,
       })
       .onConflictDoNothing();
   } else if (roleToUse === 'faculty') {
@@ -134,9 +149,10 @@ export async function ensureUserInDb(
       .values({
         userId: created.id,
         employeeCode: `FAC-${100 + created.id}`,
-        department: created.department || 'Computer Science & Engineering',
-        designation: 'Assistant Professor',
-        specialization: 'Applied AI & Software Architecture',
+        department: '',
+        designation: '',
+        specialization: '',
+        officeHours: '',
       })
       .onConflictDoNothing();
   }
@@ -146,9 +162,11 @@ export async function ensureUserInDb(
     uid: created.uid,
     email: created.email,
     fullName: created.fullName,
-    role: (created.role as 'student' | 'faculty' | 'admin') || 'student',
+    role: (created.role as DbUser['role']) || 'student',
     avatarUrl: created.avatarUrl,
     department: created.department,
+    universityId: created.universityId,
+    isDemo: created.isDemo,
     isActive: created.isActive,
   };
 }
@@ -158,6 +176,14 @@ export const requireAuth = async (
   res: Response,
   next: NextFunction,
 ): Promise<void> => {
+  try {
+    await ensureSeeded();
+  } catch (error) {
+    console.error('Authentication setup failed:', error);
+    res.status(500).json({ error: 'Authentication setup could not access the database.' });
+    return;
+  }
+
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     res.status(401).json({ error: 'Unauthorized: Missing Bearer token' });
@@ -203,9 +229,11 @@ export const requireAuth = async (
         uid: row.uid,
         email: row.email,
         fullName: row.fullName,
-        role: (row.role as 'student' | 'faculty' | 'admin') || 'student',
+        role: (row.role as DbUser['role']) || 'student',
         avatarUrl: row.avatarUrl,
         department: row.department,
+        universityId: row.universityId,
+        isDemo: row.isDemo,
         isActive: row.isActive,
       };
       next();
@@ -243,7 +271,22 @@ export const requireAuth = async (
   }
 };
 
-export function requireRole(...roles: Array<'student' | 'faculty' | 'admin'>) {
+export function requireUniversity(req: AuthRequest, res: Response, next: NextFunction): void {
+  if (!req.dbUser) {
+    res.status(401).json({ error: 'Unauthorized' });
+    return;
+  }
+  if (req.dbUser.universityId === null) {
+    res.status(403).json({
+      error: 'Join your university with its code to access this feature.',
+      code: 'UNIVERSITY_REQUIRED',
+    });
+    return;
+  }
+  next();
+}
+
+export function requireRole(...roles: Array<DbUser['role']>) {
   return (req: AuthRequest, res: Response, next: NextFunction): void => {
     if (!req.dbUser) {
       res.status(401).json({ error: 'Unauthorized' });

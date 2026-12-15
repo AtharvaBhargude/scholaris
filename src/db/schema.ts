@@ -8,7 +8,16 @@ import {
   serial,
   text,
   timestamp,
+  unique,
 } from 'drizzle-orm/pg-core';
+
+export const universities = pgTable('universities', {
+  id: serial('id').primaryKey(),
+  name: text('name').notNull(),
+  joinCode: text('join_code').notNull().unique(),
+  isDemo: boolean('is_demo').notNull().default(false),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
 
 export const users = pgTable('users', {
   id: serial('id').primaryKey(),
@@ -16,9 +25,11 @@ export const users = pgTable('users', {
   email: text('email').notNull().unique(),
   passwordHash: text('password_hash'),
   fullName: text('full_name').notNull(),
-  role: text('role').notNull().default('student'), // 'student' | 'faculty' | 'admin'
+  role: text('role').notNull().default('student'), // 'student' | 'faculty' | 'admin' | 'developer'
   avatarUrl: text('avatar_url'),
-  department: text('department').default('Computer Science & Engineering'),
+  department: text('department').default(''),
+  universityId: integer('university_id').references(() => universities.id),
+  isDemo: boolean('is_demo').notNull().default(false),
   isActive: boolean('is_active').notNull().default(true),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
@@ -44,14 +55,15 @@ export const institutions = pgTable('institutions', {
 
 export const courses = pgTable('courses', {
   id: serial('id').primaryKey(),
-  code: text('code').notNull().unique(),
+  universityId: integer('university_id').references(() => universities.id),
+  code: text('code').notNull(),
   title: text('title').notNull(),
   department: text('department').notNull(),
   credits: integer('credits').notNull().default(4),
   semester: text('semester').notNull().default('Fall 2026'),
   facultyUserId: integer('faculty_user_id').references(() => users.id),
   createdAt: timestamp('created_at').defaultNow().notNull(),
-});
+}, (table) => [unique('courses_university_code_unique').on(table.universityId, table.code)]);
 
 export const subjects = pgTable('subjects', {
   id: serial('id').primaryKey(),
@@ -65,18 +77,19 @@ export const studentProfiles = pgTable('student_profiles', {
   id: serial('id').primaryKey(),
   userId: integer('user_id').references(() => users.id).notNull().unique(),
   studentCode: text('student_code').notNull(),
-  department: text('department').notNull().default('Computer Science & Engineering'),
-  semester: integer('semester').notNull().default(6),
-  cgpa: real('cgpa').notNull().default(8.4),
-  targetCareer: text('target_career').default('Machine Learning Engineer'),
-  targetDegree: text('target_degree').default('M.S. in Computer Science'),
-  preferredLocation: text('preferred_location').default('United States / Singapore'),
-  budgetUsd: integer('budget_usd').default(45000),
+  department: text('department').notNull().default(''),
+  collegeName: text('college_name').notNull().default(''),
+  semester: integer('semester').notNull().default(0),
+  cgpa: real('cgpa').notNull().default(0),
+  targetCareer: text('target_career'),
+  targetDegree: text('target_degree'),
+  preferredLocation: text('preferred_location'),
+  budgetUsd: integer('budget_usd'),
   entranceScores: jsonb('entrance_scores').$type<Record<string, string | number>>().default({}),
   skills: jsonb('skills').$type<string[]>().default([]),
   interests: jsonb('interests').$type<string[]>().default([]),
   strengths: jsonb('strengths').$type<string[]>().default([]),
-  workEnvironment: text('work_environment').default('Hybrid / Research-Oriented'),
+  workEnvironment: text('work_environment'),
   bio: text('bio').default(''),
   assignedFacultyId: integer('assigned_faculty_id').references(() => users.id),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
@@ -87,9 +100,9 @@ export const facultyProfiles = pgTable('faculty_profiles', {
   userId: integer('user_id').references(() => users.id).notNull().unique(),
   employeeCode: text('employee_code').notNull(),
   department: text('department').notNull(),
-  designation: text('designation').notNull().default('Associate Professor'),
-  specialization: text('specialization').default('Machine Learning & Systems'),
-  officeHours: text('office_hours').default('Mon / Wed 14:00 - 16:00'),
+  designation: text('designation').notNull().default(''),
+  specialization: text('specialization').default(''),
+  officeHours: text('office_hours').default(''),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
 
@@ -351,6 +364,40 @@ export const passwordResets = pgTable('password_resets', {
   resetCode: text('reset_code').notNull(),
   expiresAt: timestamp('expires_at').notNull(),
   used: boolean('used').notNull().default(false),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const userReports = pgTable('user_reports', {
+  id: serial('id').primaryKey(),
+  userId: integer('user_id').references(() => users.id).notNull(),
+  universityId: integer('university_id').references(() => universities.id),
+  category: text('category').notNull(),
+  message: text('message').notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const appRatings = pgTable('app_ratings', {
+  id: serial('id').primaryKey(),
+  userId: integer('user_id').references(() => users.id).notNull().unique(),
+  rating: integer('rating').notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const platformSettings = pgTable('platform_settings', {
+  key: text('key').primaryKey(),
+  value: text('value').notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const apiUsageEvents = pgTable('api_usage_events', {
+  id: serial('id').primaryKey(),
+  userId: integer('user_id').references(() => users.id),
+  universityId: integer('university_id').references(() => universities.id),
+  path: text('path').notNull(),
+  method: text('method').notNull(),
+  statusCode: integer('status_code').notNull(),
+  durationMs: integer('duration_ms').notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
