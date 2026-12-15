@@ -29,8 +29,9 @@ Configure these in `.env` locally and in your hosting provider's secret manager 
 - `GROQ_API_KEY`: Groq API key (server-side only)
 - `GROQ_MODEL`: Optional chat model override (defaults to `openai/gpt-oss-120b`)
 - `APP_URL`: Hosted application URL
-- `SQL_HOST`, `SQL_USER`, `SQL_PASSWORD`, `SQL_DB_NAME`, `SQL_ADMIN_USER`, `SQL_ADMIN_PASSWORD`: PostgreSQL connection credentials
-- `SQL_SSL`: Set to `true` for Supabase TLS connections; optionally set `SQL_SSL_CA_PATH` to Supabase's downloaded CA certificate if Node reports a certificate-chain error.
+- `SQL_HOST`, `SQL_PORT`, `SQL_USER`, `SQL_PASSWORD`, `SQL_DB_NAME`, `SQL_ADMIN_USER`, `SQL_ADMIN_PASSWORD`: PostgreSQL connection credentials
+- `SQL_SSL`: Set to `true` to enable TLS for PostgreSQL.
+- `SQL_SSL_MODE`: `require` encrypts the connection without verifying the server certificate; `verify-full` enables certificate verification and can use `SQL_SSL_CA_PATH` for a trusted CA file.
 
 ## Local & Docker Commands
 

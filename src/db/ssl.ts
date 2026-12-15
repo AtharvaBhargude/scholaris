@@ -6,6 +6,14 @@ export function getSqlSslConfig(): boolean | ConnectionOptions {
     return false;
   }
 
+  const sslMode = process.env['SQL_SSL_MODE'] || 'verify-full';
+  if (sslMode === 'require') {
+    return { rejectUnauthorized: false };
+  }
+  if (sslMode !== 'verify-full') {
+    throw new Error('SQL_SSL_MODE must be either "require" or "verify-full".');
+  }
+
   const caPath = process.env['SQL_SSL_CA_PATH'];
   if (!caPath) {
     return true;

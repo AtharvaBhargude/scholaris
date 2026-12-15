@@ -9,8 +9,14 @@ declare global {
 
 export const createPool = () => {
   if (!global._postgresPool) {
+    const port = Number(process.env['SQL_PORT'] || '5432');
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error('SQL_PORT must be an integer between 1 and 65535.');
+    }
+
     global._postgresPool = new Pool({
       host: process.env['SQL_HOST'],
+      port,
       user: process.env['SQL_USER'],
       password: process.env['SQL_PASSWORD'],
       database: process.env['SQL_DB_NAME'],
