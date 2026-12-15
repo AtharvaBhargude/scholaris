@@ -694,7 +694,7 @@ export function AdmissionAssistantModule() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-5 border-b border-[#E2E8F0] dark:border-[#1E293B]">
+      <div className="flex flex-col items-start gap-4 pb-5 border-b border-[#E2E8F0] dark:border-[#1E293B]">
         <div>
           <p className="text-xs font-medium text-[#2563EB]">
             Module 01 · Indian & Global Admissions ({indiaCount} Indian + {institutions.length - indiaCount} Global Catalog + Live Web Lookup)
@@ -705,17 +705,19 @@ export function AdmissionAssistantModule() {
           </p>
         </div>
 
-        <SpringTabs
-          layoutId="admission-tabs"
-          activeTab={tab}
-          onChange={setTab}
-          className="self-start"
-          tabs={[
-            { id: 'matcher', label: 'Course & Exam Matcher' },
-            { id: 'catalog', label: 'Universities Directory' },
-            { id: 'chat', label: 'AI Advisor Chat' },
-          ]}
-        />
+        <div className="w-full max-w-3xl">
+          <SpringTabs
+            layoutId="admission-tabs"
+            activeTab={tab}
+            onChange={setTab}
+            equalWidth
+            tabs={[
+              { id: 'matcher', label: 'Course & Exam Matcher' },
+              { id: 'catalog', label: 'Universities Directory' },
+              { id: 'chat', label: 'AI Advisor Chat' },
+            ]}
+          />
+        </div>
       </div>
 
       <AnimatePresence>
