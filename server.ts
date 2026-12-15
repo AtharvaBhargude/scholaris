@@ -3857,6 +3857,31 @@ app.get('/api/practice-tests', requireAuth, async (req: AuthRequest, res: Respon
   }
 });
 
+app.delete('/api/practice-tests/:id', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const testId = Number(req.params.id);
+    if (!Number.isInteger(testId) || testId < 1) {
+      res.status(400).json({ error: 'Invalid practice test ID.' });
+      return;
+    }
+
+    const [deleted] = await db
+      .delete(practiceTests)
+      .where(and(eq(practiceTests.id, testId), eq(practiceTests.userId, req.dbUser!.id)))
+      .returning({ id: practiceTests.id });
+
+    if (!deleted) {
+      res.status(404).json({ error: 'Practice test not found.' });
+      return;
+    }
+
+    res.json({ message: 'Practice test deleted.' });
+  } catch (error) {
+    console.error('Delete practice test error:', error);
+    res.status(500).json({ error: 'Failed to delete practice test.' });
+  }
+});
+
 app.post('/api/ai/practice-tests/generate', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const { subject, questionCount, difficulty } = req.body as {

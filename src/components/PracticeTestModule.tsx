@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import {
+  ArrowLeft,
   Award,
   CheckCircle2,
   ClipboardCheck,
@@ -7,6 +8,7 @@ import {
   Play,
   RotateCcw,
   Sparkles,
+  Trash2,
   XCircle,
 } from 'lucide-react';
 import { authFetch } from '../lib/firebase.ts';
@@ -62,6 +64,7 @@ export function PracticeTestModule() {
   const [submitting, setSubmitting] = useState(false);
   const [loadingHistory, setLoadingHistory] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [deletingTestId, setDeletingTestId] = useState<number | null>(null);
 
   const [history, setHistory] = useState<PracticeTestRecord[]>([]);
   const [activeTest, setActiveTest] = useState<PracticeTestRecord | null>(null);
@@ -152,6 +155,29 @@ export function PracticeTestModule() {
     }
   }
 
+  async function deletePracticeTest(testId: number) {
+    if (!window.confirm('Delete this practice test and its review? This cannot be undone.')) return;
+    setDeletingTestId(testId);
+    setError(null);
+    try {
+      const res = await authFetch(`/api/practice-tests/${testId}`, { method: 'DELETE' });
+      const data = await res.json() as { error?: string };
+      if (!res.ok) throw new Error(data.error || 'Failed to delete practice test.');
+
+      setHistory((previous) => previous.filter((test) => test.id !== testId));
+      if (activeTest?.id === testId) {
+        setActiveTest(null);
+        setTopicBreakdown([]);
+        setCurrentIdx(0);
+        setAnswers([]);
+      }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to delete practice test.');
+    } finally {
+      setDeletingTestId(null);
+    }
+  }
+
   function openSavedTest(test: PracticeTestRecord) {
     setError(null);
     setActiveTest(test);
@@ -191,10 +217,16 @@ export function PracticeTestModule() {
           {activeTest && (
             <button
               type="button"
-              onClick={() => setActiveTest(null)}
-              className="px-3.5 py-2 rounded-lg border border-[#E2E8F0] bg-white text-xs font-semibold hover:border-[#2563EB] dark:bg-[#111827] dark:border-[#1E293B] whitespace-nowrap shrink-0"
+              onClick={() => {
+                setActiveTest(null);
+                setTopicBreakdown([]);
+                setCurrentIdx(0);
+                setAnswers([]);
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#E2E8F0] bg-white text-xs font-semibold hover:border-[#2563EB] dark:bg-[#111827] dark:border-[#1E293B] whitespace-nowrap shrink-0"
             >
-              New Subject Test
+              <ArrowLeft className="h-3.5 w-3.5" />
+              Back to Practice Tests
             </button>
           )}
         </div>
@@ -298,7 +330,7 @@ export function PracticeTestModule() {
                 <label className="block text-[11px] font-semibold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8] mb-1.5">
                   Difficulty Level
                 </label>
-                <div className="grid grid-cols-4 gap-2">
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                   {(['Mixed', 'Easy', 'Intermediate', 'Hard'] as const).map((level) => (
                     <button
                       key={level}
@@ -355,7 +387,7 @@ export function PracticeTestModule() {
                 {history.map((item) => (
                   <div
                     key={item.id}
-                    className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3.5 flex items-center justify-between gap-3 dark:bg-[#0B1120] dark:border-[#1E293B]"
+                    className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3.5 flex flex-col gap-3 dark:bg-[#0B1120] dark:border-[#1E293B] sm:flex-row sm:items-center sm:justify-between"
                   >
                     <div className="min-w-0">
                       <p className="text-xs font-bold truncate">{item.subject}</p>
@@ -366,13 +398,29 @@ export function PracticeTestModule() {
                           : 'In Progress'}
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => openSavedTest(item)}
-                      className="px-3 py-1.5 rounded-lg border border-[#E2E8F0] bg-white text-[11px] font-semibold hover:border-[#2563EB] hover:text-[#2563EB] dark:bg-[#111827] dark:border-[#1E293B] whitespace-nowrap shrink-0"
-                    >
-                      {item.status === 'completed' ? 'Review' : 'Resume'}
-                    </button>
+                    <div className="flex items-center justify-end gap-2 shrink-0">
+                      <button
+                          type="button"
+                          onClick={() => openSavedTest(item)}
+                          className="px-3 py-1.5 rounded-lg border border-[#E2E8F0] bg-white text-[11px] font-semibold hover:border-[#2563EB] hover:text-[#2563EB] dark:bg-[#111827] dark:border-[#1E293B] whitespace-nowrap"
+                      >
+                          {item.status === 'completed' ? 'Review' : 'Resume'}
+                      </button>
+                      <button
+                          type="button"
+                          disabled={deletingTestId === item.id}
+                          onClick={() => void deletePracticeTest(item.id)}
+                          aria-label={`Delete ${item.subject} practice test`}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[#E2E8F0] bg-white px-2.5 py-1.5 text-[11px] font-semibold text-[#64748B] hover:border-red-200 hover:bg-red-50 hover:text-red-600 disabled:opacity-50 dark:bg-[#111827] dark:border-[#1E293B] dark:hover:border-red-900 dark:hover:bg-red-950/30 dark:hover:text-red-300"
+                      >
+                          {deletingTestId === item.id ? (
+                            <span className="block h-3.5 w-3.5 animate-spin rounded-full border-2 border-current border-r-transparent" />
+                          ) : (
+                            <Trash2 className="h-3.5 w-3.5" />
+                          )}
+                          Delete
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -527,11 +575,21 @@ export function PracticeTestModule() {
                 <h2 className="text-lg font-bold mt-0.5">{activeTest.subject}</h2>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+              <div className="flex flex-wrap items-center gap-2.5">
                 <div className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] text-xs font-bold tabular-nums dark:bg-[#0B1120] dark:border-[#1E293B]">
                   <Award className="h-4 w-4 text-[#10B981]" />
                   Score: {activeTest.score}/{activeTest.questionCount} ({activeTest.percentage}%)
                 </div>
+
+                <button
+                  type="button"
+                  disabled={deletingTestId === activeTest.id}
+                  onClick={() => void deletePracticeTest(activeTest.id)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 px-3 py-2 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:opacity-50 dark:border-red-900 dark:text-red-300 dark:hover:bg-red-950/30"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Delete Test
+                </button>
 
                 <MotionButton
                   type="button"
