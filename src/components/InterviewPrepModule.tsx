@@ -1055,16 +1055,27 @@ export function InterviewPrepModule() {
                   {activeSession.targetRole} · {responses.length}/{questions.length} Answered
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  windowOpenRef.current = true;
-                  setInterviewWindowOpen(true);
-                }}
-                className="px-4 py-2 text-xs font-semibold text-white bg-[#2563EB] hover:bg-blue-700 rounded-lg"
-              >
-                Reopen Interview Window
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={deletingSessionId === activeSession.id}
+                  onClick={() => void deleteSession(activeSession.id)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 px-3 py-2 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:opacity-50 dark:border-red-900 dark:text-red-300 dark:hover:bg-red-950/30"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Delete interview
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    windowOpenRef.current = true;
+                    setInterviewWindowOpen(true);
+                  }}
+                  className="px-4 py-2 text-xs font-semibold text-white bg-[#2563EB] hover:bg-blue-700 rounded-lg"
+                >
+                  Reopen Interview Window
+                </button>
+              </div>
             </div>
           )}
 
@@ -1087,7 +1098,7 @@ export function InterviewPrepModule() {
           {sessions.length > 0 && (
             <div className="rounded-xl border border-[#E2E8F0] bg-white p-5 space-y-2.5 dark:bg-[#111827] dark:border-[#1E293B]">
               <p className="text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
-                Past Interview Sessions (click to open in window)
+                Your Interview Sessions (click to open in window)
               </p>
               <div className="grid max-h-80 grid-cols-1 gap-2.5 overflow-y-auto pr-1 sm:grid-cols-2">
                 {sessions.map((s) => (
@@ -1120,13 +1131,14 @@ export function InterviewPrepModule() {
                       onClick={() => void deleteSession(s.id)}
                       aria-label={`Delete ${s.targetRole} interview`}
                       title="Delete interview"
-                      className="shrink-0 rounded-md p-2 text-[#64748B] transition-colors hover:bg-red-50 hover:text-red-600 disabled:opacity-50 dark:hover:bg-red-950/30 dark:hover:text-red-300"
+                      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[#E2E8F0] px-2 py-1.5 text-[11px] font-semibold text-[#64748B] transition-colors hover:border-red-200 hover:bg-red-50 hover:text-red-600 disabled:opacity-50 dark:border-[#1E293B] dark:hover:border-red-900 dark:hover:bg-red-950/30 dark:hover:text-red-300"
                     >
                       {deletingSessionId === s.id ? (
-                        <span className="block h-4 w-4 animate-spin rounded-full border-2 border-current border-r-transparent" />
+                        <span className="block h-3.5 w-3.5 animate-spin rounded-full border-2 border-current border-r-transparent" />
                       ) : (
-                        <Trash2 className="h-4 w-4" />
+                        <Trash2 className="h-3.5 w-3.5" />
                       )}
+                      Delete
                     </button>
                   </div>
                 ))}
@@ -1177,7 +1189,7 @@ export function InterviewPrepModule() {
                   </div>
                 </div>
 
-                <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center justify-end gap-2">
                   <span className={`rounded-full px-2.5 py-1 text-[11px] font-semibold ${
                     interviewMode === 'live'
                       ? 'bg-blue-100 text-blue-700 dark:bg-blue-950/50 dark:text-blue-300'
@@ -1188,6 +1200,21 @@ export function InterviewPrepModule() {
                   <span className="text-xs font-mono font-semibold text-[#475569] dark:text-[#94A3B8] tabular-nums">
                     {responses.length} / {questions.length}
                   </span>
+
+                  <button
+                    type="button"
+                    disabled={deletingSessionId === activeSession.id}
+                    onClick={() => void deleteSession(activeSession.id)}
+                    aria-label="Delete this interview"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 px-2.5 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:opacity-50 dark:border-red-900 dark:text-red-300 dark:hover:bg-red-950/30"
+                  >
+                    {deletingSessionId === activeSession.id ? (
+                      <span className="block h-3.5 w-3.5 animate-spin rounded-full border-2 border-current border-r-transparent" />
+                    ) : (
+                      <Trash2 className="h-3.5 w-3.5" />
+                    )}
+                    Delete
+                  </button>
 
                   <button
                     type="button"

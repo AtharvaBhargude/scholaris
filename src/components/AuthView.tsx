@@ -214,7 +214,7 @@ export function AuthView({ onBack, onAuthenticated, demoLoginEnabled }: AuthView
                 setMode(next);
                 setError(null);
               }}
-              className="w-full grid grid-cols-4"
+              equalWidth
               tabs={[
                 { id: 'login', label: 'Sign In' },
                 { id: 'register', label: 'Register' },

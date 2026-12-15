@@ -161,6 +161,7 @@ interface SpringTabsProps<T extends string> {
   onChange: (id: T) => void;
   layoutId: string;
   className?: string;
+  equalWidth?: boolean;
 }
 
 export function SpringTabs<T extends string>({
@@ -169,10 +170,11 @@ export function SpringTabs<T extends string>({
   onChange,
   layoutId,
   className = '',
+  equalWidth = false,
 }: SpringTabsProps<T>) {
   return (
     <div
-      className={`inline-flex items-center gap-1 p-1 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] dark:bg-[#111827] dark:border-[#1E293B] ${className}`}
+      className={`${equalWidth ? 'flex w-full' : 'inline-flex'} items-center gap-1 p-1 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] dark:bg-[#111827] dark:border-[#1E293B] ${className}`}
     >
       {tabs.map((t) => {
         const isActive = activeTab === t.id;
@@ -181,7 +183,11 @@ export function SpringTabs<T extends string>({
             key={t.id}
             type="button"
             onClick={() => onChange(t.id)}
-            className={`relative px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 z-10 ${
+            className={`relative py-1.5 font-medium rounded-md transition-colors z-10 ${
+              equalWidth
+                ? 'min-w-0 flex-1 px-1 text-[10px] text-center whitespace-normal sm:px-2 sm:text-xs'
+                : 'px-3 text-xs whitespace-nowrap shrink-0'
+            } ${
               isActive
                 ? 'text-[#0F172A] dark:text-white'
                 : 'text-[#475569] hover:text-[#0F172A] dark:text-[#94A3B8] dark:hover:text-white'
