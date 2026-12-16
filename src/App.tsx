@@ -47,6 +47,7 @@ import { GuidedWalkthroughModal } from './components/GuidedWalkthroughModal.tsx'
 import { DeveloperConsoleModule } from './components/DeveloperConsoleModule.tsx';
 import { UniversityJoinView } from './components/UniversityJoinView.tsx';
 import { ReportIssueModal } from './components/ReportIssueModal.tsx';
+import { VoiceActionProvider } from './lib/VoiceActionContext.tsx';
 import { EASE_SETTLE } from './components/ui/MotionPrimitives.tsx';
 
 const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: typeof LayoutDashboard }> = [
@@ -71,6 +72,7 @@ const DEVELOPER_NAV_ITEMS: Array<{ id: NavSection; label: string; icon: typeof L
 export default function App() {
   const [view, setView] = useState<'landing' | 'auth' | 'app'>('landing');
   const [activeNav, setActiveNav] = useState<NavSection>('dashboard');
+  const [tabRefreshKey, setTabRefreshKey] = useState(0);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [isDark, setIsDark] = useState<boolean>(() => {
     try {
@@ -242,6 +244,18 @@ export default function App() {
 
   return (
     <MotionConfig reducedMotion="user">
+      <VoiceActionProvider
+        onNavigate={(tab) => setActiveNav(tab)}
+        onActionCompleted={(tab) => {
+          setTabRefreshKey((key) => key + 1);
+          if (tab === 'settings') {
+            void fetchSessionProfile()
+              .then(() => setActiveNav('settings'))
+              .catch((error: unknown) => console.error('Failed to refresh profile after voice update:', error));
+          }
+        }}
+        isDeveloper={user?.role === 'developer'}
+      >
       {checkingSession ? (
         <div className="min-h-screen flex items-center justify-center bg-white dark:bg-[#0B1120]">
           <motion.div
@@ -532,7 +546,7 @@ export default function App() {
                 <main className="flex-1 p-4 sm:p-8 pb-24 max-w-7xl w-full mx-auto">
                   <AnimatePresence mode="wait">
                     <motion.div
-                      key={activeNav}
+                      key={`${activeNav}-${tabRefreshKey}`}
                       initial={{ opacity: 0, y: 10 }}
                       animate={{ opacity: 1, y: 0 }}
                       exit={{ opacity: 0, y: -6 }}
@@ -606,6 +620,7 @@ export default function App() {
           )}
         </AnimatePresence>
       )}
+      </VoiceActionProvider>
     </MotionConfig>
   );
 }

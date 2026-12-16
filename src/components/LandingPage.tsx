@@ -283,12 +283,12 @@ export function LandingPage({ onGetStarted, onDemoLogin, demoLoginEnabled, isDar
                   initial={{ opacity: 0, y: 12 }}
                   animate={{ opacity: 1, y: 0 }}
                   transition={{ duration: 0.4, delay: 0.24, ease: EASE_SETTLE }}
-                  className="absolute bottom-0 inset-x-0 p-6 text-white"
+                  className="absolute bottom-0 inset-x-0 p-3 text-white sm:p-6"
                 >
-                  <div className="grid grid-cols-3 gap-4 rounded-lg bg-[#0F172A]/85 backdrop-blur-sm border border-white/15 p-4">
-                    <div>
+                  <div className="grid grid-cols-1 gap-3 rounded-lg bg-[#0F172A]/85 backdrop-blur-sm border border-white/15 p-3 sm:grid-cols-2 sm:gap-4 sm:p-4 lg:grid-cols-3">
+                    <div className="min-w-0">
                       <p className="text-[11px] text-slate-300">ML Model Fit</p>
-                      <p className="font-mono text-lg font-semibold tabular-nums text-[#10B981]">
+                      <p className="break-words font-mono text-sm font-semibold tabular-nums text-[#10B981] sm:text-lg">
                         R²{' '}
                         <AnimatedNumber
                           value={overview ? overview.mlModelMetrics.r2 : 0.89}
@@ -296,18 +296,18 @@ export function LandingPage({ onGetStarted, onDemoLogin, demoLoginEnabled, isDar
                         />
                       </p>
                     </div>
-                    <div>
+                    <div className="min-w-0">
                       <p className="text-[11px] text-slate-300">Verified Catalog</p>
-                      <p className="font-mono text-lg font-semibold tabular-nums">
+                      <p className="break-words font-mono text-sm font-semibold tabular-nums sm:text-lg">
                         <AnimatedNumber
                           value={overview ? overview.stats.verifiedInstitutions : 6}
                         />{' '}
                         Universities
                       </p>
                     </div>
-                    <div>
+                    <div className="min-w-0">
                       <p className="text-[11px] text-slate-300">Core Modules</p>
-                      <p className="font-mono text-lg font-semibold tabular-nums">
+                      <p className="break-words font-mono text-sm font-semibold tabular-nums sm:text-lg">
                         <AnimatedNumber value={7} /> Connected
                       </p>
                     </div>

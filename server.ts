@@ -814,14 +814,19 @@ app.put('/api/auth/profile', requireAuth, async (req: AuthRequest, res: Response
     const actor = req.dbUser!;
     const { fullName, department, collegeName, cgpa, semester, targetCareer, targetDegree, preferredLocation, budgetUsd, skills, interests, strengths, workEnvironment, bio, designation, specialization, officeHours } = req.body as Record<string, unknown>;
 
+    const userUpdates: { fullName?: string; department?: string; updatedAt: Date } = {
+      updatedAt: new Date(),
+    };
     if (typeof fullName === 'string' && fullName.trim().length > 1) {
+      userUpdates.fullName = fullName.trim();
+    }
+    if (typeof department === 'string') {
+      userUpdates.department = department.trim();
+    }
+    if (Object.keys(userUpdates).length > 1) {
       await db
         .update(users)
-        .set({
-          fullName: fullName.trim(),
-          department: typeof department === 'string' ? department.trim() : actor.department,
-          updatedAt: new Date(),
-        })
+        .set(userUpdates)
         .where(eq(users.id, actor.id));
     }
 

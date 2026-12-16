@@ -11,6 +11,7 @@ Scholaris is a full-stack academic and career intelligence platform connecting n
 - **ML & AI Layer**:
   - Supervised Random Forest Regressor (`src/server/ml-predictor.ts`) with 80/20 train/test evaluation (`R²`, `MAE`, `Accuracy`) and explainable feature attribution
   - Centralized Groq API service (`src/server/ai-service.ts`) using Groq's OpenAI-compatible chat, speech-to-text, and text-to-speech endpoints
+  - The voice assistant can clarify missing details, then create or update supported records across user tabs only after explicit spoken or button confirmation. It does not expose delete, account-role, ban, credential, or quiz-publishing actions; resume text must be supplied by the user.
 
 ## Core Modules
 

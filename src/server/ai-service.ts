@@ -3,7 +3,9 @@ const GROQ_MODEL = process.env['GROQ_MODEL'] || 'openai/gpt-oss-120b';
 
 const Type = {
   ARRAY: 'array',
+  BOOLEAN: 'boolean',
   INTEGER: 'integer',
+  NUMBER: 'number',
   OBJECT: 'object',
   STRING: 'string',
 } as const;
@@ -1063,6 +1065,8 @@ export type VoiceNavTab =
   | 'interview'
   | 'settings';
 
+import type { VoiceActionTab, VoiceActionValue } from '../types/voice.ts';
+
 const VALID_NAV_TABS: ReadonlySet<string> = new Set([
   'dashboard',
   'admission',
@@ -1076,6 +1080,205 @@ const VALID_NAV_TABS: ReadonlySet<string> = new Set([
   'interview',
   'settings',
 ]);
+
+const VALID_VOICE_OPERATIONS: Record<VoiceActionTab, ReadonlySet<string>> = {
+  dashboard: new Set(),
+  admission: new Set(['match', 'lookup', 'chat']),
+  students: new Set(['record_attendance', 'record_marks', 'create_course', 'update_student']),
+  quizzes: new Set(['create']),
+  practice: new Set(['generate']),
+  performance: new Set(['predict']),
+  resume: new Set(['analyze']),
+  career: new Set(['generate']),
+  learning: new Set(['generate', 'update_progress']),
+  interview: new Set(['start']),
+  settings: new Set(['update_profile']),
+};
+
+function isVoiceActionTab(value: string): value is VoiceActionTab {
+  return value === 'dashboard' ||
+    value === 'admission' ||
+    value === 'students' ||
+    value === 'quizzes' ||
+    value === 'practice' ||
+    value === 'performance' ||
+    value === 'resume' ||
+    value === 'career' ||
+    value === 'learning' ||
+    value === 'interview' ||
+    value === 'settings';
+}
+
+function normalizeVoiceActionValue(value: unknown, depth = 0): VoiceActionValue | undefined {
+  if (depth > 4) return undefined;
+  if (
+    typeof value === 'string' ||
+    typeof value === 'number' ||
+    typeof value === 'boolean' ||
+    value === null
+  ) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    const items: VoiceActionValue[] = [];
+    for (const item of value) {
+      const normalized = normalizeVoiceActionValue(item, depth + 1);
+      if (normalized === undefined) return undefined;
+      items.push(normalized);
+    }
+    return items;
+  }
+  if (typeof value === 'object') {
+    const fields: Record<string, VoiceActionValue> = {};
+    for (const [key, nestedValue] of Object.entries(value)) {
+      const normalized = normalizeVoiceActionValue(nestedValue, depth + 1);
+      if (normalized === undefined) return undefined;
+      fields[key] = normalized;
+    }
+    return fields;
+  }
+  return undefined;
+}
+
+const REQUIRED_VOICE_FIELDS: Record<string, string[]> = {
+  'admission.match': ['programCategory', 'qualification', 'preferredCourse', 'cgpa'],
+  'admission.lookup': ['query'],
+  'admission.chat': ['query'],
+  'students.record_attendance': ['attendanceDate', 'attendanceStatus'],
+  'students.record_marks': ['assessmentTitle', 'score'],
+  'students.create_course': ['courseCode', 'courseTitle', 'department'],
+  'students.update_student': [],
+  'quizzes.create': ['title', 'topic', 'questionCount'],
+  'practice.generate': ['subject', 'questionCount'],
+  'performance.predict': [],
+  'resume.analyze': ['targetRole', 'resumeText'],
+  'career.generate': ['academicBackground', 'skillsText', 'interestsText'],
+  'learning.generate': ['targetGoal'],
+  'learning.update_progress': ['moduleName'],
+  'interview.start': ['targetRole'],
+  'settings.update_profile': [],
+};
+
+function normalizeVoiceAction(raw: {
+  targetTab?: string;
+  operation?: string;
+  summary?: string;
+  fields?: Record<string, unknown>;
+} | undefined, userRole: string) {
+  if (!raw || userRole === 'developer') return null;
+  const rawTargetTab = (raw.targetTab || '').trim();
+  if (!isVoiceActionTab(rawTargetTab)) return null;
+  const targetTab = rawTargetTab;
+  const operation = (raw.operation || '').trim().toLowerCase();
+  if (!VALID_VOICE_OPERATIONS[targetTab]?.has(operation)) return null;
+
+  const fields: Record<string, VoiceActionValue> = {};
+  for (const [key, value] of Object.entries(raw.fields || {})) {
+    const normalized = normalizeVoiceActionValue(value);
+    if (typeof normalized === 'string') {
+      fields[key] = normalized.slice(0, key === 'resumeText' ? 10000 : 1000);
+    } else if (normalized !== undefined) {
+      fields[key] = normalized;
+    }
+  }
+
+  const requiredFields = REQUIRED_VOICE_FIELDS[`${targetTab}.${operation}`] || [];
+  if (requiredFields.some((field) => fields[field] === undefined || fields[field] === null || fields[field] === '')) {
+    return null;
+  }
+  const hasStudent = typeof fields['studentId'] === 'number' || typeof fields['studentName'] === 'string';
+  const hasCourse = typeof fields['courseId'] === 'number' || typeof fields['courseName'] === 'string';
+  if (
+    (targetTab === 'students' &&
+      ['record_attendance', 'record_marks'].includes(operation) &&
+      (!hasStudent || !hasCourse)) ||
+    (targetTab === 'students' && operation === 'update_student' && userRole !== 'student' && !hasStudent) ||
+    (targetTab === 'quizzes' && operation === 'create' && !hasCourse) ||
+    (targetTab === 'performance' && operation === 'predict' && userRole !== 'student' && !hasStudent)
+  ) {
+    return null;
+  }
+  if (
+    targetTab === 'students' &&
+    operation === 'update_student' &&
+    !['cgpa', 'semester', 'targetCareer', 'department'].some((field) => fields[field] !== undefined)
+  ) {
+    return null;
+  }
+  if (
+    ((targetTab === 'students' && ['record_attendance', 'record_marks'].includes(operation)) ||
+      (targetTab === 'quizzes' && operation === 'create')) &&
+    userRole !== 'faculty' &&
+    userRole !== 'admin'
+  ) {
+    return null;
+  }
+  if (targetTab === 'students' && operation === 'create_course' && userRole !== 'admin') {
+    return null;
+  }
+  if (
+    targetTab === 'practice' &&
+    operation === 'generate' &&
+    (typeof fields['questionCount'] !== 'number' ||
+      !Number.isInteger(fields['questionCount']) ||
+      fields['questionCount'] < 5 ||
+      fields['questionCount'] > 20)
+  ) {
+    return null;
+  }
+  if (
+    targetTab === 'learning' &&
+    operation === 'generate' &&
+    fields['weeklyHours'] !== undefined &&
+    (typeof fields['weeklyHours'] !== 'number' ||
+      fields['weeklyHours'] < 2 ||
+      fields['weeklyHours'] > 50)
+  ) {
+    return null;
+  }
+  if (
+    targetTab === 'learning' &&
+    operation === 'update_progress' &&
+    fields['status'] === undefined &&
+    fields['progressPercent'] === undefined
+  ) {
+    return null;
+  }
+  if (
+    targetTab === 'learning' &&
+    operation === 'update_progress' &&
+    typeof fields['progressPercent'] === 'number' &&
+    (fields['progressPercent'] < 0 || fields['progressPercent'] > 100)
+  ) {
+    return null;
+  }
+  if (
+    targetTab === 'resume' &&
+    operation === 'analyze' &&
+    typeof fields['resumeText'] === 'string' &&
+    fields['resumeText'].trim().length < 40
+  ) {
+    return null;
+  }
+  if (
+    targetTab === 'quizzes' &&
+    operation === 'create' &&
+    (typeof fields['questionCount'] !== 'number' ||
+      !Number.isInteger(fields['questionCount']) ||
+      fields['questionCount'] < 1 ||
+      fields['questionCount'] > 20)
+  ) {
+    return null;
+  }
+  if (operation === 'update_profile' && Object.keys(fields).length === 0) return null;
+
+  return {
+    targetTab,
+    operation,
+    summary: (raw.summary || '').trim().slice(0, 300),
+    fields,
+  };
+}
 
 export async function runVoiceAssistantAI(params: {
   message: string;
@@ -1192,7 +1395,20 @@ RULES:
 2. PERCENTILE / SCORE -> BEST COLLEGE QUESTIONS: If the user asks score-based college questions such as "I have 91 percentile, which is the best college?" or "I scored 620 in NEET / 650 in GATE, where should I apply?", give concrete, helpful, realistic recommendations using the Verified Institutions Catalog AND general Indian admission pathways (covering JEE Main home-state NITs/IIITs via CSAB, MHT-CET/KCET/WBJEE CAP rounds, BITSAT/VIT/Manipal/COEP/VJTI, GATE COAP/CCMT, NEET MCC, etc.), naming the best realistic options for that exact percentile/score, approximate fees, and counselling portal. Ask or clarify exam type briefly only if needed, AFTER giving top actionable suggestions immediately!
 3. ANSWER EVERY TYPE OF QUESTION: Answer any question the user asks—admissions, percentiles/cutoffs, tab summaries, coding, ML concepts, resume edits, career advice, study plans, interview tips, or general academic questions—accurately and helpfully without refusing normal queries.
 4. VERIFIED DATA INTEGRITY: When citing figures from the Verified Institutions Catalog or user snapshot, stick to accurate numbers and never fabricate fake personal grades not present in the snapshot.
-5. TAB SWITCHING: If the user asks to open/switch/go to a tab OR explicitly asks to start a tool on another tab (e.g., "open resume analyzer", "open live mock interview", "take me to admissions", "show my attendance", "go to dashboard"), set targetTab to that exact tab ID and confirm naturally. Otherwise set targetTab to "".`;
+5. TAB SWITCHING: If the user asks to open/switch/go to a tab OR explicitly asks to start a tool on another tab (e.g., "open resume analyzer", "open live mock interview", "take me to admissions", "show my attendance", "go to dashboard"), set targetTab to that exact tab ID and confirm naturally. Otherwise set targetTab to "".
+6. VOICE FORM ACTIONS: Help users prepare create, edit, lookup, and generation actions in the tabs. The app will read the proposed changes back and will only perform them after the user explicitly confirms. Never perform delete, ban, account-role change, credential change, publish/activate/stop, or other destructive/security-sensitive actions by voice. Never invent student IDs, scores, dates, course IDs, profile values, or exam results. For an incomplete request, ask one concise follow-up question and leave voiceAction.targetTab, operation, and summary empty.
+7. ACTIONS YOU MAY PROPOSE (only after all required values are known):
+- admission: "match" requires programCategory, qualification, preferredCourse, and cgpa from the user's saved profile or explicit answer; "lookup" and "chat" require query. Optional fields: academicScoreLabel, examScores, preferredLocation, budgetInr, budgetUsd, includeLiveWebSearch. Never invent grades.
+- students: "record_attendance" requires a student name or ID, course name or ID, attendanceDate, attendanceStatus; "record_marks" requires a student name or ID, course name or ID, assessmentTitle, score; "create_course" requires courseCode, courseTitle, and department; "update_student" requires at least one of cgpa, semester, targetCareer, or department, plus a student name or ID for faculty/admin. For student accounts, update only the signed-in student's own profile. Only propose actions allowed for the current role.
+- quizzes: "create" requires title, course name or ID, topic, questionCount. Keep newly created quizzes as drafts. Do not start or publish them.
+- practice: "generate" requires subject and questionCount from 5 to 20; difficulty is optional.
+- performance: "predict" requires a student name or ID for faculty/admin; for a student account use the signed-in student's own record.
+- resume: "analyze" requires targetRole and at least 40 characters of resumeText; optional jobDescription. Ask the user to paste or dictate resume text; never invoke file picking.
+- career: "generate" requires academicBackground, skillsText, and interestsText. Use the current user's saved profile only when those details are actually present in the supplied snapshot; otherwise ask. Optional fields are industriesText, careerGoals, strengthsText, and workEnvironment.
+- learning: "generate" requires targetGoal; optional currentSkills, weeklyHours (2-50), and experienceLevel. "update_progress" requires a moduleName and either status or progressPercent; only update the signed-in student's own learning path.
+- interview: "start" requires targetRole; optional interviewMode, difficulty, and interviewType. Never delete or overwrite an existing session.
+- settings: "update_profile" may include only fields explicitly provided by the user: fullName, department, collegeName, targetCareer, targetDegree, cgpa, semester, designation, officeHours, skillsText, interestsText, strengthsText, and workEnvironment.
+Do not propose actions for read-only dashboard content.`;
 
     const formattedHistory = params.history
       .slice(-6)
@@ -1232,8 +1448,80 @@ RULES:
               items: { type: Type.STRING },
               description: '2-3 short follow-up voice questions or commands.',
             },
+            voiceAction: {
+              type: Type.OBJECT,
+              properties: {
+                targetTab: { type: Type.STRING },
+                operation: { type: Type.STRING },
+                summary: { type: Type.STRING },
+                fields: {
+                  type: Type.OBJECT,
+                  properties: {
+                    programCategory: { type: Type.STRING },
+                    qualification: { type: Type.STRING },
+                    academicScoreLabel: { type: Type.STRING },
+                    cgpa: { type: Type.NUMBER },
+                    examScores: { type: Type.STRING },
+                    preferredCourse: { type: Type.STRING },
+                    preferredLocation: { type: Type.STRING },
+                    budgetInr: { type: Type.NUMBER },
+                    budgetUsd: { type: Type.NUMBER },
+                    includeLiveWebSearch: { type: Type.BOOLEAN },
+                    query: { type: Type.STRING },
+                    studentId: { type: Type.NUMBER },
+                    studentName: { type: Type.STRING },
+                    courseId: { type: Type.NUMBER },
+                    courseName: { type: Type.STRING },
+                    moduleName: { type: Type.STRING },
+                    status: { type: Type.STRING },
+                    progressPercent: { type: Type.NUMBER },
+                    attendanceDate: { type: Type.STRING },
+                    attendanceStatus: { type: Type.STRING },
+                    assessmentTitle: { type: Type.STRING },
+                    assessmentType: { type: Type.STRING },
+                    score: { type: Type.NUMBER },
+                    maxScore: { type: Type.NUMBER },
+                    remark: { type: Type.STRING },
+                    courseCode: { type: Type.STRING },
+                    courseTitle: { type: Type.STRING },
+                    department: { type: Type.STRING },
+                    title: { type: Type.STRING },
+                    description: { type: Type.STRING },
+                    timeLimitMinutes: { type: Type.NUMBER },
+                    topic: { type: Type.STRING },
+                    questionCount: { type: Type.NUMBER },
+                    difficulty: { type: Type.STRING },
+                    subject: { type: Type.STRING },
+                    targetGoal: { type: Type.STRING },
+                    currentSkills: { type: Type.STRING },
+                    weeklyHours: { type: Type.NUMBER },
+                    experienceLevel: { type: Type.STRING },
+                    targetRole: { type: Type.STRING },
+                    interviewMode: { type: Type.STRING },
+                    interviewType: { type: Type.STRING },
+                    resumeText: { type: Type.STRING },
+                    useUploadedResume: { type: Type.BOOLEAN },
+                    jobDescription: { type: Type.STRING },
+                    academicBackground: { type: Type.STRING },
+                    skillsText: { type: Type.STRING },
+                    interestsText: { type: Type.STRING },
+                    industriesText: { type: Type.STRING },
+                    careerGoals: { type: Type.STRING },
+                    strengthsText: { type: Type.STRING },
+                    workEnvironment: { type: Type.STRING },
+                    fullName: { type: Type.STRING },
+                    collegeName: { type: Type.STRING },
+                    targetDegree: { type: Type.STRING },
+                    semester: { type: Type.NUMBER },
+                    designation: { type: Type.STRING },
+                    officeHours: { type: Type.STRING },
+                  },
+                },
+              },
+              required: ['targetTab', 'operation', 'summary', 'fields'],
+            },
           },
-          required: ['reply', 'targetTab', 'tabLabel', 'suggestedPrompts'],
+          required: ['reply', 'targetTab', 'tabLabel', 'suggestedPrompts', 'voiceAction'],
         },
       },
     });
@@ -1243,6 +1531,12 @@ RULES:
       targetTab?: string;
       tabLabel?: string;
       suggestedPrompts?: string[];
+      voiceAction?: {
+        targetTab?: string;
+        operation?: string;
+        summary?: string;
+        fields?: Record<string, unknown>;
+      };
     }>(response.text, '{}');
 
     const rawTab = (parsed.targetTab || '').trim().toLowerCase();
@@ -1253,6 +1547,7 @@ RULES:
       targetTab: validTab,
       tabLabel: validTab ? (parsed.tabLabel || validTab) : '',
       suggestedPrompts: Array.isArray(parsed.suggestedPrompts) ? parsed.suggestedPrompts.slice(0, 3) : [],
+      voiceAction: normalizeVoiceAction(parsed.voiceAction, params.userRole),
     };
   } catch (err) {
     handleAiError(err, 'voice assistant response');

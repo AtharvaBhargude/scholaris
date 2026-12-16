@@ -12,7 +12,9 @@ import {
   X,
 } from 'lucide-react';
 import { authFetch } from '../lib/firebase.ts';
+import { useVoiceActionRequest } from '../lib/VoiceActionContext.tsx';
 import type { NavSection, PlatformUser } from '../types/platform.ts';
+import type { VoiceAction, VoiceActionTab, VoiceActionValue } from '../types/voice.ts';
 import { EASE_SETTLE, TypingIndicator } from './ui/MotionPrimitives.tsx';
 
 interface SpeechRecognitionAlternativeLike {
@@ -52,6 +54,7 @@ interface BotMessage {
   text: string;
   switchedTab?: NavSection | null;
   tabLabel?: string;
+  pendingActionId?: string;
 }
 
 const TAB_LABELS: Record<NavSection, string> = {
@@ -75,6 +78,34 @@ const QUICK_VOICE_PROMPTS = [
   'I have 91 percentile, which college is best?',
   'Open mock interviews',
 ];
+
+function isVoiceActionTab(value: string): value is VoiceActionTab {
+  return value === 'dashboard' ||
+    value === 'admission' ||
+    value === 'students' ||
+    value === 'quizzes' ||
+    value === 'practice' ||
+    value === 'performance' ||
+    value === 'resume' ||
+    value === 'career' ||
+    value === 'learning' ||
+    value === 'interview' ||
+    value === 'settings';
+}
+
+function getConfirmationIntent(text: string): 'confirm' | 'cancel' | null {
+  const normalized = text.toLowerCase().replace(/[.,!?]/g, '').trim();
+  if (
+    /^(yes|yeah|yep|correct)( please)?( go ahead| do it| create it| update it| save| submit| confirm)?( now)?$/.test(normalized) ||
+    /^(confirm|go ahead|do it|save|create it|update it|submit|proceed)( please| now)?$/.test(normalized)
+  ) {
+    return 'confirm';
+  }
+  if (/^(no|nope|cancel|stop|never mind|nevermind|dont|do not)( please| it)?$/.test(normalized)) {
+    return 'cancel';
+  }
+  return null;
+}
 
 function ListeningBars({ active, colorClass = 'bg-white' }: { active: boolean; colorClass?: string }) {
   const heights = [0.45, 0.9, 0.65, 1];
@@ -122,6 +153,7 @@ export function VoiceAssistantBot({
   const [interimText, setInterimText] = useState('');
   const [errorNotice, setErrorNotice] = useState<string | null>(null);
   const [suggestions, setSuggestions] = useState<string[]>(QUICK_VOICE_PROMPTS);
+  const [pendingAction, setPendingAction] = useState<VoiceAction | null>(null);
   const [messages, setMessages] = useState<BotMessage[]>([
     {
       id: 'welcome',
@@ -142,6 +174,9 @@ export function VoiceAssistantBot({
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const finalSpeechRef = useRef('');
   const messagesRef = useRef<BotMessage[]>(messages);
+  const pendingActionRef = useRef<VoiceAction | null>(null);
+  const actionIdRef = useRef(0);
+  const requestVoiceAction = useVoiceActionRequest();
 
   useEffect(() => {
     activeNavRef.current = activeNav;
@@ -154,6 +189,10 @@ export function VoiceAssistantBot({
   useEffect(() => {
     messagesRef.current = messages;
   }, [messages]);
+
+  useEffect(() => {
+    pendingActionRef.current = pendingAction;
+  }, [pendingAction]);
 
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -338,9 +377,67 @@ export function VoiceAssistantBot({
     speakViaBrowserSynth(text, myEpoch);
   }
 
+  async function confirmPendingAction() {
+    const action = pendingActionRef.current;
+    if (!action) return;
+    pendingActionRef.current = null;
+    setPendingAction(null);
+    setSuggestions(QUICK_VOICE_PROMPTS);
+    setBotState('thinking');
+
+    let result: { ok: boolean; message: string };
+    if (!requestVoiceAction) {
+      result = { ok: false, message: 'Voice actions are unavailable in this session.' };
+    } else {
+      try {
+        result = await requestVoiceAction(action);
+      } catch (error: unknown) {
+        result = {
+          ok: false,
+          message: error instanceof Error ? error.message : 'The requested action failed.',
+        };
+      }
+    }
+
+    const reply = result.ok
+      ? `Done. ${result.message}`
+      : `I couldn't complete that. ${result.message}`;
+    setMessages((prev) => [...prev, { id: `assistant-result-${Date.now()}`, role: 'assistant', text: reply }]);
+    await speakText(reply);
+  }
+
+  async function cancelPendingAction() {
+    if (!pendingActionRef.current) return;
+    pendingActionRef.current = null;
+    setPendingAction(null);
+    setSuggestions(QUICK_VOICE_PROMPTS);
+    const reply = 'Cancelled. Nothing was changed.';
+    setMessages((prev) => [...prev, { id: `assistant-cancel-${Date.now()}`, role: 'assistant', text: reply }]);
+    await speakText(reply);
+  }
+
   async function submitPrompt(rawText: string) {
     const query = rawText.trim();
     if (!query) return;
+
+    const pending = pendingActionRef.current;
+    if (pending) {
+      const intent = getConfirmationIntent(query);
+      if (intent) {
+        setInputText('');
+        setInterimText('');
+        const userMsg: BotMessage = { id: `u-${Date.now()}`, role: 'user', text: query };
+        setMessages((prev) => [...prev, userMsg]);
+        if (intent === 'confirm') {
+          await confirmPendingAction();
+        } else {
+          await cancelPendingAction();
+        }
+        return;
+      }
+      pendingActionRef.current = null;
+      setPendingAction(null);
+    }
 
     setErrorNotice(null);
     setInterimText('');
@@ -379,6 +476,12 @@ export function VoiceAssistantBot({
         targetTab?: NavSection | null;
         tabLabel?: string;
         suggestedPrompts?: string[];
+        voiceAction?: {
+          targetTab?: string;
+          operation?: string;
+          summary?: string;
+          fields?: Record<string, VoiceActionValue>;
+        } | null;
         error?: string;
       };
 
@@ -386,10 +489,26 @@ export function VoiceAssistantBot({
         throw new Error(data.error || 'Unable to reach voice assistant.');
       }
 
-      const replyText = data.reply || 'Done.';
+      const actionTargetTab = data.voiceAction?.targetTab || '';
+      const voiceAction: VoiceAction | null =
+        isVoiceActionTab(actionTargetTab) &&
+        typeof data.voiceAction?.operation === 'string' &&
+        typeof data.voiceAction.summary === 'string' &&
+        data.voiceAction.summary.trim().length > 0
+          ? {
+              id: `voice-action-${Date.now()}-${++actionIdRef.current}`,
+              targetTab: actionTargetTab,
+              operation: data.voiceAction.operation,
+              summary: data.voiceAction.summary.trim(),
+              fields: data.voiceAction.fields || {},
+            }
+          : null;
+      const replyText = voiceAction
+        ? `${voiceAction.summary} Should I proceed? Say yes to confirm or no to cancel.`
+        : data.reply || 'Done.';
       const switchedTab = data.targetTab && TAB_LABELS[data.targetTab] ? data.targetTab : null;
 
-      if (switchedTab && switchedTab !== activeNavRef.current) {
+      if (!voiceAction && switchedTab && switchedTab !== activeNavRef.current) {
         onSwitchTab(switchedTab);
       }
 
@@ -397,12 +516,17 @@ export function VoiceAssistantBot({
         id: `a-${Date.now()}`,
         role: 'assistant',
         text: replyText,
-        switchedTab,
-        tabLabel: switchedTab ? TAB_LABELS[switchedTab] : undefined,
+        switchedTab: voiceAction ? null : switchedTab,
+        tabLabel: !voiceAction && switchedTab ? TAB_LABELS[switchedTab] : undefined,
+        pendingActionId: voiceAction?.id,
       };
 
       setMessages((prev) => [...prev, assistantMsg]);
-      if (data.suggestedPrompts && data.suggestedPrompts.length > 0) {
+      if (voiceAction) {
+        pendingActionRef.current = voiceAction;
+        setPendingAction(voiceAction);
+        setSuggestions([]);
+      } else if (data.suggestedPrompts && data.suggestedPrompts.length > 0) {
         setSuggestions(data.suggestedPrompts);
       }
 
@@ -686,6 +810,41 @@ export function VoiceAssistantBot({
                         <ArrowRight className="h-3 w-3" />
                       </button>
                     )}
+
+                    {msg.role === 'assistant' &&
+                      msg.pendingActionId &&
+                      pendingAction?.id === msg.pendingActionId && (
+                        <div className="mt-2 flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMessages((prev) => [...prev, {
+                                id: `u-confirm-${Date.now()}`,
+                                role: 'user',
+                                text: 'Confirm',
+                              }]);
+                              void confirmPendingAction();
+                            }}
+                            className="rounded-md bg-[#2563EB] px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-blue-700"
+                          >
+                            Yes, proceed
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMessages((prev) => [...prev, {
+                                id: `u-cancel-${Date.now()}`,
+                                role: 'user',
+                                text: 'Cancel',
+                              }]);
+                              void cancelPendingAction();
+                            }}
+                            className="rounded-md border border-[#E2E8F0] px-2.5 py-1.5 text-[11px] font-semibold text-[#475569] hover:border-red-300 hover:text-red-600 dark:border-[#1E293B] dark:text-[#94A3B8]"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      )}
                   </div>
 
                   {msg.role === 'assistant' && (
@@ -776,7 +935,13 @@ export function VoiceAssistantBot({
                 type="text"
                 value={inputText}
                 onChange={(e) => setInputText(e.target.value)}
-                placeholder={botState === 'listening' ? 'Listening...' : 'Ask anything or switch tabs...'}
+                placeholder={
+                  botState === 'listening'
+                    ? 'Listening...'
+                    : pendingAction
+                      ? 'Say yes to proceed or no to cancel...'
+                      : 'Ask anything or switch tabs...'
+                }
                 className="flex-1 min-w-0 h-9 px-3 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] text-xs text-[#0F172A] placeholder:text-[#64748B] focus:outline-none focus:border-[#2563EB] dark:border-[#1E293B] dark:bg-[#0B1120] dark:text-[#F8FAFC]"
               />
 
